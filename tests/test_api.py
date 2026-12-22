@@ -140,4 +140,4 @@ def test_return_endpoint_restocks_and_rejects_excess(client: TestClient) -> None
         },
     )
     assert too_many.status_code == 422
-    assert "нет достаточного объёма продаж" in too_many.json()["detail"]
+    assert "продано с учётом возвратов: 2 шт." in too_many.json()["detail"]

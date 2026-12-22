@@ -47,7 +47,8 @@ class InvalidReturnError(ValueError):
         formatted_date: str = _format_ru_date(return_date)
         super().__init__(
             f"На {formatted_date} по товару «{product_name}» нет достаточного объёма продаж "
-            f"для возврата: продано (нетто) {sold_net} шт., запрошен возврат {requested} шт."
+            f"для возврата: продано с учётом возвратов: {sold_net} шт., "
+            f"запрошен возврат {requested} шт."
         )
 
 

@@ -71,10 +71,7 @@ def run_idempotent_demo_sync(
     ).fetchone()
 
     if existing is not None and str(existing["payload_hash"]) == payload_hash:
-        message: str = (
-            f"Дубль отклонён: событие {external_id} уже загружено ранее "
-            f"(payload_hash совпал, пересчёт FIFO не выполнялся)."
-        )
+        message: str = "Повторная загрузка пропущена: эта продажа Wildberries уже учтена ранее."
         conn.execute(
             """
             INSERT INTO sync_runs (
@@ -119,9 +116,8 @@ def run_idempotent_demo_sync(
     add_sale(conn, sale_payload, external_order_id=external_id)
 
     inserted_message: str = (
-        f"Новое событие {external_id} сохранено в raw_marketplace_events, "
-        f"добавлена продажа WB ({sale_payload.product_name}, {sale_payload.quantity} шт.), "
-        f"FIFO пересчитан."
+        f"Загружена продажа из Wildberries ({sale_payload.product_name}, "
+        f"{sale_payload.quantity} шт.) — показатели и себестоимость FIFO пересчитаны."
     )
     conn.execute(
         """
@@ -186,8 +182,7 @@ def run_backdated_wb_correction(conn: sqlite3.Connection) -> BackdatedUpdateResp
 
     if existing_raw is not None and str(existing_raw["payload_hash"]) == payload_hash:
         dup_msg: str = (
-            f"Корректировка {external_event_id} уже применена ранее "
-            f"(payload_hash совпал, повторно не пересчитана)."
+            "Этот перерасчёт логистики Wildberries уже учтён ранее — повторного списания нет."
         )
         conn.execute(
             """
@@ -232,9 +227,9 @@ def run_backdated_wb_correction(conn: sqlite3.Connection) -> BackdatedUpdateResp
 
     delta_kopeks: int = new_amount_kopeks - old_amount_kopeks
     msg: str = (
-        f"WB пересчитал логистику продажи 06.12 задним числом: "
+        f"Wildberries пересчитал логистику продажи от 06.12 задним числом: "
         f"{kopeks_to_rub(old_amount_kopeks)} ₽ → {kopeks_to_rub(new_amount_kopeks)} ₽ "
-        f"(дельта +{kopeks_to_rub(delta_kopeks)} ₽). Прибыль обновлена."
+        f"(+{kopeks_to_rub(delta_kopeks)} ₽). Прибыль обновлена."
     )
     conn.execute(
         """

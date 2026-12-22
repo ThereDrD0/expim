@@ -213,7 +213,7 @@ def test_invalid_over_return_rejected_and_rolled_back(db_conn: sqlite3.Connectio
             ),
         )
 
-    assert "продано (нетто) 3 шт." in str(exc_info.value)
+    assert "продано с учётом возвратов: 3 шт." in str(exc_info.value)
     dash = get_dashboard(db_conn)
     assert len(dash.sales_detail) == 3
     assert dash.kpi.revenue == Decimal("6900.00")

@@ -14,7 +14,16 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from expim_analytics.analytics import add_receipt, add_sale, get_dashboard, run_sql_report
+from expim_analytics.analytics import (
+    add_receipt,
+    add_sale,
+    delete_receipt,
+    delete_sale,
+    get_dashboard,
+    run_sql_report,
+    update_receipt,
+    update_sale,
+)
 from expim_analytics.config import Settings
 from expim_analytics.db import connect_db, init_db, reset_db
 from expim_analytics.fifo import InsufficientStockError, InvalidReturnError
@@ -101,8 +110,53 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             entity_id=lot_id,
             message=(
                 f"Поступление «{payload.product_name}» ({payload.quantity} шт.) "
-                f"сохранено, FIFO пересчитан."
+                f"сохранено, себестоимость FIFO пересчитана."
             ),
+        )
+
+    @application.put(
+        "/api/receipts/{lot_id}",
+        response_model=MutationResponse,
+        tags=["operations"],
+    )
+    def api_update_receipt(lot_id: int, payload: ReceiptCreate, conn: DbDep) -> MutationResponse:
+        try:
+            update_receipt(conn, lot_id, payload)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (InsufficientStockError, InvalidReturnError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Нельзя изменить поступление #{lot_id}: {exc}",
+            ) from exc
+        return MutationResponse(
+            status="ok",
+            entity_id=lot_id,
+            message=(
+                f"Поступление #{lot_id} («{payload.product_name}», {payload.quantity} шт.) "
+                f"обновлено, себестоимость FIFO пересчитана."
+            ),
+        )
+
+    @application.delete(
+        "/api/receipts/{lot_id}",
+        response_model=MutationResponse,
+        tags=["operations"],
+    )
+    def api_delete_receipt(lot_id: int, conn: DbDep) -> MutationResponse:
+        try:
+            delete_receipt(conn, lot_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (InsufficientStockError, InvalidReturnError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Нельзя удалить поступление #{lot_id}: {exc}",
+            ) from exc
+        return MutationResponse(
+            status="ok",
+            entity_id=lot_id,
+            message=f"Поступление #{lot_id} удалено, остатки и FIFO пересчитаны.",
         )
 
     @application.post(
@@ -123,8 +177,55 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
             entity_id=sale_id,
             message=(
                 f"{op_label} {payload.marketplace} «{payload.product_name}» "
-                f"({payload.quantity} шт.) {op_verb}, FIFO пересчитан."
+                f"({payload.quantity} шт.) {op_verb}, себестоимость FIFO пересчитана."
             ),
+        )
+
+    @application.put(
+        "/api/sales/{sale_id}",
+        response_model=MutationResponse,
+        tags=["operations"],
+    )
+    def api_update_sale(sale_id: int, payload: SaleCreate, conn: DbDep) -> MutationResponse:
+        try:
+            update_sale(conn, sale_id, payload)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (InsufficientStockError, InvalidReturnError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Нельзя изменить операцию #{sale_id}: {exc}",
+            ) from exc
+        op_label: str = "Возврат" if payload.operation_type == "return" else "Продажа"
+        op_verb: str = "обновлён" if payload.operation_type == "return" else "обновлена"
+        return MutationResponse(
+            status="ok",
+            entity_id=sale_id,
+            message=(
+                f"{op_label} #{sale_id} ({payload.marketplace}, «{payload.product_name}») "
+                f"{op_verb}, показатели пересчитаны."
+            ),
+        )
+
+    @application.delete(
+        "/api/sales/{sale_id}",
+        response_model=MutationResponse,
+        tags=["operations"],
+    )
+    def api_delete_sale(sale_id: int, conn: DbDep) -> MutationResponse:
+        try:
+            delete_sale(conn, sale_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (InsufficientStockError, InvalidReturnError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Нельзя удалить операцию #{sale_id}: {exc}",
+            ) from exc
+        return MutationResponse(
+            status="ok",
+            entity_id=sale_id,
+            message=f"Операция #{sale_id} удалена, остатки и FIFO пересчитаны.",
         )
 
     @application.post("/api/demo-sync", response_model=DemoSyncResponse, tags=["integrations"])

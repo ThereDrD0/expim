@@ -51,17 +51,15 @@ CATEGORY_LABELS: dict[str, str] = {
 
 
 def _get_or_create_product(conn: sqlite3.Connection, raw_name: str) -> int:
-    """Находит товар по имени или создаёт новый с уникальным внутренним SKU."""
-    product_name: str = raw_name.strip()
-    existing: sqlite3.Row | None = conn.execute(
-        "SELECT id FROM products WHERE name = ?",
-        (product_name,),
-    ).fetchone()
-    if existing is not None:
-        return int(existing["id"])
+    """Находит товар без учёта регистра/пробелов (включая кириллицу) или создаёт новый SKU."""
+    product_name: str = " ".join(raw_name.strip().split())
+    target_key: str = product_name.casefold()
+    all_rows: list[sqlite3.Row] = conn.execute("SELECT id, name FROM products").fetchall()
+    for row in all_rows:
+        if " ".join(str(row["name"]).strip().split()).casefold() == target_key:
+            return int(row["id"])
 
-    count_row: sqlite3.Row | None = conn.execute("SELECT COUNT(*) AS cnt FROM products").fetchone()
-    next_num: int = (int(count_row["cnt"]) if count_row is not None else 0) + 1
+    next_num: int = len(all_rows) + 1
     sku: str = f"SKU-{next_num:03d}"
     while (
         conn.execute("SELECT 1 FROM products WHERE internal_sku = ?", (sku,)).fetchone() is not None
@@ -171,6 +169,153 @@ def add_sale(
         recalculate_fifo(conn)
         conn.commit()
         return sale_id
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def update_receipt(conn: sqlite3.Connection, lot_id: int, payload: ReceiptCreate) -> None:
+    """Обновляет существующее поступление и пересчитывает FIFO в одной транзакции."""
+    try:
+        exists: sqlite3.Row | None = conn.execute(
+            "SELECT id FROM stock_lots WHERE id = ?",
+            (lot_id,),
+        ).fetchone()
+        if exists is None:
+            raise LookupError(f"Поступление #{lot_id} не найдено.")
+
+        product_id: int = _get_or_create_product(conn, payload.product_name)
+        unit_cost_kopeks: int = rub_to_kopeks(payload.unit_cost)
+        conn.execute(
+            """
+            UPDATE stock_lots
+            SET product_id = ?, received_date = ?, quantity_received = ?, unit_cost_kopeks = ?
+            WHERE id = ?
+            """,
+            (
+                product_id,
+                payload.received_date.isoformat(),
+                payload.quantity,
+                unit_cost_kopeks,
+                lot_id,
+            ),
+        )
+        recalculate_fifo(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def delete_receipt(conn: sqlite3.Connection, lot_id: int) -> None:
+    """Удаляет поступление, только если оставшихся партий хватает на все продажи."""
+    try:
+        exists: sqlite3.Row | None = conn.execute(
+            "SELECT id FROM stock_lots WHERE id = ?",
+            (lot_id,),
+        ).fetchone()
+        if exists is None:
+            raise LookupError(f"Поступление #{lot_id} не найдено.")
+
+        conn.execute("DELETE FROM stock_lots WHERE id = ?", (lot_id,))
+        recalculate_fifo(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def update_sale(conn: sqlite3.Connection, sale_id: int, payload: SaleCreate) -> None:
+    """Обновляет продажу или возврат и связанные расходы с пересчётом FIFO."""
+    try:
+        existing: sqlite3.Row | None = conn.execute(
+            "SELECT id, external_order_id FROM sales WHERE id = ?",
+            (sale_id,),
+        ).fetchone()
+        if existing is None:
+            raise LookupError(f"Операция #{sale_id} не найдена.")
+
+        product_id: int = _get_or_create_product(conn, payload.product_name)
+        order_key: str = (
+            str(existing["external_order_id"])
+            if existing["external_order_id"] is not None
+            else f"manual-{sale_id}"
+        )
+        sale_date_str: str = payload.sale_date.isoformat()
+        unit_price_kopeks: int = rub_to_kopeks(payload.unit_price)
+        gross_revenue_kopeks: int = payload.quantity * unit_price_kopeks
+        revenue_kopeks: int = (
+            gross_revenue_kopeks if payload.operation_type == "sale" else -gross_revenue_kopeks
+        )
+
+        conn.execute(
+            """
+            UPDATE sales
+            SET marketplace = ?, product_id = ?, operation_type = ?, return_restock = ?,
+                sale_date = ?, quantity = ?, unit_price_kopeks = ?, revenue_kopeks = ?
+            WHERE id = ?
+            """,
+            (
+                payload.marketplace,
+                product_id,
+                payload.operation_type,
+                int(payload.return_restock),
+                sale_date_str,
+                payload.quantity,
+                unit_price_kopeks,
+                revenue_kopeks,
+                sale_id,
+            ),
+        )
+
+        conn.execute("DELETE FROM financial_transactions WHERE sale_id = ?", (sale_id,))
+        expense_items: list[tuple[str, int]] = [
+            ("commission", rub_to_kopeks(payload.commission)),
+            ("logistics", rub_to_kopeks(payload.logistics)),
+            ("return_logistics", rub_to_kopeks(payload.return_logistics)),
+            ("ads", rub_to_kopeks(payload.ads)),
+        ]
+        for category, amount_kopeks in expense_items:
+            if amount_kopeks == 0:
+                continue
+            conn.execute(
+                """
+                INSERT INTO financial_transactions (
+                    marketplace, external_event_id, occurred_at,
+                    product_id, sale_id, category, amount_kopeks
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    payload.marketplace,
+                    f"{order_key}:{category}",
+                    sale_date_str,
+                    product_id,
+                    sale_id,
+                    category,
+                    amount_kopeks,
+                ),
+            )
+
+        recalculate_fifo(conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def delete_sale(conn: sqlite3.Connection, sale_id: int) -> None:
+    """Удаляет продажу или возврат, только если оставшиеся операции остаются корректными."""
+    try:
+        exists: sqlite3.Row | None = conn.execute(
+            "SELECT id FROM sales WHERE id = ?",
+            (sale_id,),
+        ).fetchone()
+        if exists is None:
+            raise LookupError(f"Операция #{sale_id} не найдена.")
+
+        conn.execute("DELETE FROM sales WHERE id = ?", (sale_id,))
+        recalculate_fifo(conn)
+        conn.commit()
     except Exception:
         conn.rollback()
         raise
