@@ -21,6 +21,7 @@ dev = [
     "httpx>=0.28.0",
     "ruff>=0.8.0",
     "mypy>=1.13.0",
+    "playwright>=1.66.1",
 ]
 
 [project.scripts]
@@ -67,3 +68,6 @@ mypy_path = "src"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "e2e: сквозные браузерные тесты через Playwright",
+]

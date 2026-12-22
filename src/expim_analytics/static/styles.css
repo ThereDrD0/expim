@@ -36,7 +36,7 @@ body {
 }
 
 .page {
-  max-width: 1360px;
+  max-width: 1400px;
   margin: 0 auto;
   padding: 20px 24px 40px;
   display: flex;
@@ -86,8 +86,13 @@ body {
 .actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
+}
+
+.actions .btn {
+  padding: 7px 11px;
+  font-size: 12.5px;
 }
 
 .btn {
@@ -137,6 +142,89 @@ body {
 .btn-ghost:hover {
   color: var(--text);
   background: var(--surface);
+}
+
+.btn-danger {
+  background: var(--red);
+  color: #fff;
+}
+
+.btn-danger:hover {
+  background: #b91c1c;
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.icon-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 12px;
+  cursor: pointer;
+  line-height: 1.2;
+  margin-left: 3px;
+}
+
+.icon-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: #eff6ff;
+}
+
+.icon-btn-danger:hover {
+  border-color: var(--red);
+  color: var(--red);
+  background: var(--red-bg);
+}
+
+.modal-narrow {
+  width: min(440px, 100%);
+}
+
+.confirm-text {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.live-info {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--border);
+}
+
+.live-info.ok {
+  background: var(--green-bg);
+  border-color: #a7f3d0;
+  color: #065f46;
+}
+
+.live-info.info {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1e40af;
+}
+
+.live-info.warn {
+  background: var(--amber-bg);
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+.live-info.err {
+  background: var(--red-bg);
+  border-color: #fecaca;
+  color: #991b1b;
 }
 
 .card {

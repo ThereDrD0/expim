@@ -8,6 +8,10 @@ const state = {
   selectedProduct: "",
   expandedSales: new Set(),
   lastDashboard: null,
+  fullDashboard: null,
+  editingReceiptId: null,
+  editingSaleId: null,
+  pendingDelete: null,
   charts: {
     pnl: null,
     products: null,
@@ -31,6 +35,10 @@ function esc(value) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function normName(value) {
+  return String(value ?? "").trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 function fmtRub(value) {
@@ -91,9 +99,179 @@ async function fetchJson(url, options = {}) {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(data.detail || `Ошибка HTTP ${response.status}`);
+    throw new Error(data.detail || `Ошибка сервера (${response.status})`);
   }
   return data;
+}
+
+function findCanonicalProduct(rawName) {
+  const dash = state.fullDashboard || state.lastDashboard;
+  if (!dash) return null;
+  const key = normName(rawName);
+  if (!key) return null;
+  return dash.by_product.find((p) => normName(p.product_name) === key) || null;
+}
+
+function computeProductAvailability(productName, opDate, excludeSaleId) {
+  const dash = state.fullDashboard || state.lastDashboard;
+  if (!dash || !productName || !opDate) {
+    return { exists: false, availableStock: 0, netSold: 0 };
+  }
+  const key = normName(productName);
+  const existingProduct = dash.by_product.find((p) => normName(p.product_name) === key);
+  if (!existingProduct) {
+    return { exists: false, availableStock: 0, netSold: 0 };
+  }
+
+  let receivedUpToDate = 0;
+  for (const r of dash.receipts) {
+    if (normName(r.product_name) === key && r.received_date <= opDate) {
+      receivedUpToDate += Number(r.quantity);
+    }
+  }
+
+  let netSoldUpToDate = 0;
+  let unreturnedDefects = 0;
+  for (const s of dash.sales_detail) {
+    if (excludeSaleId !== null && s.sale_id === excludeSaleId) continue;
+    if (normName(s.product_name) !== key || s.sale_date > opDate) continue;
+    const qty = Number(s.quantity);
+    if (s.operation_type === "sale") {
+      netSoldUpToDate += qty;
+    } else {
+      netSoldUpToDate -= qty;
+      if (!s.return_restock) {
+        unreturnedDefects += qty;
+      }
+    }
+  }
+
+  const availableStock = Math.max(0, receivedUpToDate - netSoldUpToDate - unreturnedDefects);
+  return {
+    exists: true,
+    canonicalName: existingProduct.product_name,
+    availableStock,
+    netSold: Math.max(0, netSoldUpToDate),
+  };
+}
+
+function updateReceiptLiveValidation() {
+  const form = document.getElementById("form-receipt");
+  const infoEl = document.getElementById("receipt-live-info");
+  const fd = new FormData(form);
+  const recDate = String(fd.get("received_date") || "");
+  const rawName = String(fd.get("product_name") || "").trim();
+  const dash = state.fullDashboard || state.lastDashboard;
+
+  if (!rawName || !recDate || !dash) {
+    infoEl.classList.add("hidden");
+    return;
+  }
+
+  const existing = findCanonicalProduct(rawName);
+  const messages = [];
+  if (!existing) {
+    messages.push(`Товар «${rawName}» будет создан в справочнике.`);
+  } else {
+    if (existing.product_name !== rawName) {
+      messages.push(`Будет сопоставлен с существующим товаром «${existing.product_name}».`);
+    }
+    const key = normName(rawName);
+    const hasLaterSales = dash.sales_detail.some(
+      (s) => normName(s.product_name) === key && s.sale_date >= recDate
+    );
+    if (hasLaterSales) {
+      messages.push(
+        "Дата раньше проведённых продаж — после сохранения себестоимость прошлых продаж пересчитается автоматически."
+      );
+    }
+  }
+
+  if (messages.length) {
+    infoEl.textContent = messages.join(" ");
+    infoEl.className = "live-info info";
+  } else {
+    infoEl.classList.add("hidden");
+  }
+}
+
+function updateSaleFormModeAndValidation() {
+  const form = document.getElementById("form-sale");
+  const modeInput = form.querySelector('input[name="operation_type"]:checked');
+  const isReturn = Boolean(modeInput && modeInput.value === "return");
+
+  document.getElementById("field-return-logistics").classList.toggle("hidden", !isReturn);
+  document.getElementById("field-return-restock").classList.toggle("hidden", !isReturn);
+  document.getElementById("field-commission").classList.toggle("hidden", isReturn);
+  document.getElementById("field-logistics").classList.toggle("hidden", isReturn);
+  document.getElementById("field-ads").classList.toggle("hidden", isReturn);
+
+  const submitBtn = document.getElementById("btn-submit-sale");
+  if (state.editingSaleId !== null) {
+    submitBtn.textContent = "Сохранить изменения";
+  } else {
+    submitBtn.textContent = isReturn ? "Оформить возврат" : "Сохранить продажу";
+  }
+
+  const infoEl = document.getElementById("sale-live-info");
+  const lossEl = document.getElementById("sale-loss-warning");
+  const fd = new FormData(form);
+  const opDate = String(fd.get("sale_date") || "");
+  const rawName = String(fd.get("product_name") || "").trim();
+  const qty = Number(fd.get("quantity") || 0);
+  const unitPrice = Number(fd.get("unit_price") || 0);
+
+  let blocked = false;
+  if (rawName && opDate) {
+    const avail = computeProductAvailability(rawName, opDate, state.editingSaleId);
+    if (!avail.exists) {
+      infoEl.textContent = isReturn
+        ? `Товара «${rawName}» ещё нет в учёте — оформить возврат невозможно.`
+        : `Товара «${rawName}» ещё нет на складе — сначала добавьте поступление.`;
+      infoEl.className = "live-info err";
+      blocked = true;
+    } else if (isReturn) {
+      if (qty > avail.netSold) {
+        infoEl.textContent = `На ${fmtDate(opDate)} продано с учётом возвратов: ${avail.netSold} шт. Нельзя оформить возврат на ${qty} шт.`;
+        infoEl.className = "live-info err";
+        blocked = true;
+      } else {
+        infoEl.textContent = `На ${fmtDate(opDate)} по товару «${avail.canonicalName}» можно вернуть до ${avail.netSold} шт.`;
+        infoEl.className = "live-info ok";
+      }
+    } else {
+      if (qty > avail.availableStock) {
+        infoEl.textContent = `На ${fmtDate(opDate)} на складе доступно: ${avail.availableStock} шт. Нельзя продать ${qty} шт.`;
+        infoEl.className = "live-info err";
+        blocked = true;
+      } else {
+        infoEl.textContent = `На ${fmtDate(opDate)} по товару «${avail.canonicalName}» на складе доступно: ${avail.availableStock} шт.`;
+        infoEl.className = "live-info ok";
+      }
+    }
+  } else {
+    infoEl.classList.add("hidden");
+  }
+
+  // Превентивное предупреждение о возможной опечатке в цене (убыточная продажа)
+  if (!isReturn && qty > 0 && unitPrice >= 0) {
+    const rev = qty * unitPrice;
+    const exp =
+      Number(fd.get("commission") || 0) +
+      Number(fd.get("logistics") || 0) +
+      Number(fd.get("ads") || 0);
+    if (rev - exp <= 0) {
+      lossEl.textContent =
+        "Внимание: расходы равны или превышают выручку — операция не принесёт прибыли. Проверьте цену и расходы.";
+      lossEl.classList.remove("hidden");
+    } else {
+      lossEl.classList.add("hidden");
+    }
+  } else {
+    lossEl.classList.add("hidden");
+  }
+
+  submitBtn.disabled = blocked;
 }
 
 function renderCharts(data) {
@@ -103,7 +281,6 @@ function renderCharts(data) {
   const Chart = window.Chart;
   const kpi = data.kpi;
 
-  // 1. Мост прибыли (P&L)
   const pnlCtx = document.getElementById("chart-pnl");
   if (state.charts.pnl) state.charts.pnl.destroy();
   state.charts.pnl = new Chart(pnlCtx, {
@@ -119,94 +296,63 @@ function renderCharts(data) {
             Number(kpi.expenses_total),
             Number(kpi.net_profit),
           ],
-          backgroundColor: ["#2563eb", "#64748b", "#d97706", Number(kpi.net_profit) >= 0 ? "#059669" : "#dc2626"],
+          backgroundColor: [
+            "#2563eb",
+            "#64748b",
+            "#d97706",
+            Number(kpi.net_profit) >= 0 ? "#059669" : "#dc2626",
+          ],
           borderRadius: 6,
         },
       ],
     },
     options: {
+      animation: { duration: 150 },
       responsive: true,
       maintainAspectRatio: false,
       plugins: {
         legend: { display: false },
-        tooltip: {
-          callbacks: {
-            label: (ctx) => fmtRub(ctx.parsed.y),
-          },
-        },
+        tooltip: { callbacks: { label: (ctx) => fmtRub(ctx.parsed.y) } },
       },
       scales: {
         y: {
           beginAtZero: true,
-          ticks: {
-            callback: (val) => `${Number(val).toLocaleString("ru-RU")} ₽`,
-          },
+          ticks: { callback: (val) => `${Number(val).toLocaleString("ru-RU")} ₽` },
         },
       },
     },
   });
 
-  // 2. Экономика по товарам
   const prodCtx = document.getElementById("chart-products");
   if (state.charts.products) state.charts.products.destroy();
-  const prodLabels = data.by_product.map((p) => p.product_name);
   state.charts.products = new Chart(prodCtx, {
     type: "bar",
     data: {
-      labels: prodLabels,
+      labels: data.by_product.map((p) => p.product_name),
       datasets: [
-        {
-          label: "Выручка",
-          data: data.by_product.map((p) => Number(p.revenue)),
-          backgroundColor: "#2563eb",
-          borderRadius: 5,
-        },
-        {
-          label: "FIFO",
-          data: data.by_product.map((p) => Number(p.fifo_cogs)),
-          backgroundColor: "#94a3b8",
-          borderRadius: 5,
-        },
-        {
-          label: "Расходы",
-          data: data.by_product.map((p) => Number(p.expenses_total)),
-          backgroundColor: "#d97706",
-          borderRadius: 5,
-        },
-        {
-          label: "Прибыль",
-          data: data.by_product.map((p) => Number(p.net_profit)),
-          backgroundColor: "#059669",
-          borderRadius: 5,
-        },
+        { label: "Выручка", data: data.by_product.map((p) => Number(p.revenue)), backgroundColor: "#2563eb", borderRadius: 5 },
+        { label: "FIFO", data: data.by_product.map((p) => Number(p.fifo_cogs)), backgroundColor: "#94a3b8", borderRadius: 5 },
+        { label: "Расходы", data: data.by_product.map((p) => Number(p.expenses_total)), backgroundColor: "#d97706", borderRadius: 5 },
+        { label: "Прибыль", data: data.by_product.map((p) => Number(p.net_profit)), backgroundColor: "#059669", borderRadius: 5 },
       ],
     },
     options: {
+      animation: { duration: 150 },
       responsive: true,
       maintainAspectRatio: false,
       plugins: {
-        legend: {
-          position: "bottom",
-          labels: { boxWidth: 10, font: { size: 11 } },
-        },
-        tooltip: {
-          callbacks: {
-            label: (ctx) => `${ctx.dataset.label}: ${fmtRub(ctx.parsed.y)}`,
-          },
-        },
+        legend: { position: "bottom", labels: { boxWidth: 10, font: { size: 11 } } },
+        tooltip: { callbacks: { label: (ctx) => `${ctx.dataset.label}: ${fmtRub(ctx.parsed.y)}` } },
       },
       scales: {
         y: {
           beginAtZero: true,
-          ticks: {
-            callback: (val) => `${Number(val).toLocaleString("ru-RU")} ₽`,
-          },
+          ticks: { callback: (val) => `${Number(val).toLocaleString("ru-RU")} ₽` },
         },
       },
     },
   });
 
-  // 3. Структура расходов (Doughnut)
   const expCtx = document.getElementById("chart-expenses");
   if (state.charts.expenses) state.charts.expenses.destroy();
   const nonZeroExp = data.expense_breakdown.filter((e) => Number(e.amount) > 0);
@@ -226,14 +372,12 @@ function renderCharts(data) {
       ],
     },
     options: {
+      animation: { duration: 150 },
       responsive: true,
       maintainAspectRatio: false,
       cutout: "58%",
       plugins: {
-        legend: {
-          position: "bottom",
-          labels: { boxWidth: 10, font: { size: 11 } },
-        },
+        legend: { position: "bottom", labels: { boxWidth: 10, font: { size: 11 } } },
         tooltip: {
           callbacks: {
             label: (ctx) => {
@@ -279,7 +423,7 @@ function renderSalesTable(data) {
                   return `<li>${prefix} #${sl.lot_id} от <strong>${fmtDate(sl.received_date)}</strong>: ${Math.abs(sl.quantity)} шт. × ${fmtRub(sl.unit_cost)} = <strong>${fmtRub(sl.total_cost)}</strong></li>`;
                 })
                 .join("")
-            : `<li><em>Товар списан в брак/утиль — партия не восстанавливалась, себестоимость осталась в расходах.</em></li>`;
+            : `<li><em>Товар списан в брак — партия не восстанавливалась, себестоимость осталась в расходах.</em></li>`;
 
           const retLogLine = Number(s.expenses.return_logistics) > 0
             ? `<li>Обратная логистика: <strong>${fmtRub(s.expenses.return_logistics)}</strong></li>`
@@ -297,10 +441,14 @@ function renderSalesTable(data) {
             <td class="num">${fmtRub(s.expenses.total)}</td>
             <td class="num ${moneyClass(s.net_profit)}"><strong>${fmtRub(s.net_profit)}</strong></td>
             <td class="num"><span class="badge ${marginBadgeClass(s.margin_pct)}">${fmtPct(s.margin_pct)}</span></td>
+            <td class="num">
+              <button class="icon-btn" type="button" data-edit-sale="${s.sale_id}" title="Редактировать операцию">✎</button>
+              <button class="icon-btn icon-btn-danger" type="button" data-delete-sale="${s.sale_id}" title="Удалить операцию">🗑</button>
+            </td>
             <td class="muted">${expanded ? "▲" : "▼"}</td>
           </tr>
           <tr class="detail-row ${expanded ? "" : "hidden"}" data-detail-for="${s.sale_id}">
-            <td colspan="11">
+            <td colspan="12">
               <div class="detail-grid">
                 <div class="detail-box">
                   <h4>Движение по партиям FIFO</h4>
@@ -327,7 +475,7 @@ function renderSalesTable(data) {
           </tr>`;
         })
         .join("")
-    : `<tr><td colspan="11" class="muted">За выбранный период и фильтр операций нет.</td></tr>`;
+    : `<tr><td colspan="12" class="muted">За выбранный период и фильтр операций нет.</td></tr>`;
 }
 
 function renderDashboard(data) {
@@ -340,11 +488,10 @@ function renderDashboard(data) {
   document.getElementById("date-from").value = state.dateFrom;
   document.getElementById("date-to").value = state.dateTo;
 
-  // KPI
   const kpi = data.kpi;
   document.getElementById("kpi-revenue").textContent = fmtRub(kpi.revenue);
   document.getElementById("kpi-units").textContent = kpi.returns_units > 0
-    ? `Нетто: ${kpi.units_sold} шт. (возвраты: ${kpi.returns_units} шт.)`
+    ? `С учётом возвратов: ${kpi.units_sold} шт. (возвратов: ${kpi.returns_units} шт.)`
     : `Продано: ${kpi.units_sold} шт.`;
   document.getElementById("kpi-profit").textContent = fmtRub(kpi.net_profit);
 
@@ -364,27 +511,24 @@ function renderDashboard(data) {
   document.getElementById("kpi-inventory-sub").textContent =
     `${kpi.inventory_units} шт. на конец ${fmtDate(state.dateTo)}`;
 
-  // Бухгалтерский инвариант
   const inv = data.accounting_invariant;
   const dot = document.getElementById("invariant-icon");
   const invText = document.getElementById("invariant-text");
   dot.className = inv.is_balanced ? "status-dot" : "status-dot bad";
   invText.innerHTML = inv.is_balanced
-    ? `Контрольный баланс на ${fmtDate(inv.as_of_date)}: <strong>Закупки ${fmtRub(inv.total_purchased)}</strong> = COGS ${fmtRub(inv.total_cogs_cumulative)} + Остатки ${fmtRub(inv.inventory_value_as_of)} (сходится до копейки)`
+    ? `Контрольный баланс на ${fmtDate(inv.as_of_date)}: <strong>Закупки ${fmtRub(inv.total_purchased)}</strong> = Себестоимость проданного ${fmtRub(inv.total_cogs_cumulative)} + Остатки ${fmtRub(inv.inventory_value_as_of)} (сходится до копейки)`
     : `ВНИМАНИЕ: расхождение баланса ${fmtRub(inv.discrepancy)}!`;
 
   const syncMeta = document.getElementById("last-sync-meta");
   syncMeta.textContent = data.last_sync
-    ? `Последний синк ${data.last_sync.marketplace} (${data.last_sync.stream}): ${data.last_sync.records_upserted} прим. / ${data.last_sync.records_skipped_duplicate} дубл.`
-    : "Синк API ещё не запускался";
+    ? `Последняя загрузка ${data.last_sync.marketplace}: ${data.last_sync.records_upserted} обновл. / ${data.last_sync.records_skipped_duplicate} дубл.`
+    : "Загрузка из маркетплейсов ещё не запускалась";
 
-  // Datalist товаров для форм ввода
   const datalist = document.getElementById("products-datalist");
   datalist.innerHTML = data.by_product
     .map((p) => `<option value="${esc(p.product_name)}"></option>`)
     .join("");
 
-  // Товары (кликабельные для фильтра операций)
   const tbodyProducts = document.getElementById("tbody-products");
   tbodyProducts.innerHTML = data.by_product
     .map((p) => {
@@ -403,7 +547,6 @@ function renderDashboard(data) {
     })
     .join("");
 
-  // Площадки + колонка «Расходы / Выручка»
   const tbodyMp = document.getElementById("tbody-marketplaces");
   tbodyMp.innerHTML = data.by_marketplace.length
     ? data.by_marketplace
@@ -425,7 +568,6 @@ function renderDashboard(data) {
         .join("")
     : `<tr><td colspan="7" class="muted">За выбранный период продаж нет.</td></tr>`;
 
-  // Stacked-бар расходов
   const bar = document.getElementById("expense-stacked-bar");
   const legend = document.getElementById("expense-legend");
   bar.innerHTML = data.expense_breakdown
@@ -445,7 +587,6 @@ function renderDashboard(data) {
     )
     .join("");
 
-  // FIFO-партии
   document.getElementById("lots-caption").textContent =
     `Состояние партий, поступивших до ${fmtDate(state.dateTo)} включительно`;
   const tbodyLots = document.getElementById("tbody-lots");
@@ -480,7 +621,6 @@ function renderDashboard(data) {
         .join("")
     : `<tr><td colspan="10" class="muted">На выбранную дату партий ещё нет.</td></tr>`;
 
-  // Операции и поступления
   renderSalesTable(data);
 
   const tbodyReceipts = document.getElementById("tbody-receipts");
@@ -494,6 +634,10 @@ function renderDashboard(data) {
         <td class="num">${r.quantity} шт.</td>
         <td class="num">${fmtRub(r.unit_cost)}</td>
         <td class="num"><strong>${fmtRub(r.total_cost)}</strong></td>
+        <td class="num">
+          <button class="icon-btn" type="button" data-edit-receipt="${r.lot_id}" title="Редактировать поступление">✎</button>
+          <button class="icon-btn icon-btn-danger" type="button" data-delete-receipt="${r.lot_id}" title="Удалить поступление">🗑</button>
+        </td>
       </tr>`
     )
     .join("");
@@ -522,7 +666,7 @@ function renderSqlReport(report) {
         </tr>`
         )
         .join("")
-    : `<tr><td colspan="11" class="muted">SQL-отчёт за выбранный период не вернул строк.</td></tr>`;
+    : `<tr><td colspan="11" class="muted">За выбранный период данных нет.</td></tr>`;
   document.getElementById("sql-source-code").textContent = report.sql_query;
 }
 
@@ -550,7 +694,7 @@ function openKpiDrilldown(kind) {
         </tr>`)
       .join("");
     bodyEl.innerHTML = `
-      <div class="drilldown-summary">Выручка нетто складывается из продаж (+) и возвратов (−). Итого: <strong>${fmtRub(data.kpi.revenue)}</strong> (${data.kpi.units_sold} шт. нетто).</div>
+      <div class="drilldown-summary">Выручка складывается из продаж (+) и возвратов (−). Итого: <strong>${fmtRub(data.kpi.revenue)}</strong> (${data.kpi.units_sold} шт. с учётом возвратов).</div>
       <div class="table-wrap"><table><thead><tr><th>Дата</th><th>Тип</th><th>МП</th><th>Товар</th><th class="num">Кол-во</th><th class="num">Цена/шт.</th><th class="num">Сумма</th></tr></thead><tbody>${rows || '<tr><td colspan="7" class="muted">Операций нет.</td></tr>'}</tbody></table></div>`;
   } else if (kind === "profit") {
     titleEl.textContent = `Расшифровка чистой прибыли: ${fmtRub(data.kpi.net_profit)}`;
@@ -567,11 +711,11 @@ function openKpiDrilldown(kind) {
         </tr>`)
       .join("");
     bodyEl.innerHTML = `
-      <div class="drilldown-summary">Формула: Выручка <strong>${fmtRub(data.kpi.revenue)}</strong> − FIFO <strong>${fmtRub(data.kpi.fifo_cogs)}</strong> − Расходы <strong>${fmtRub(data.kpi.expenses_total)}</strong> = <strong>${fmtRub(data.kpi.net_profit)}</strong> (маржа ${fmtPct(data.kpi.margin_pct)}).</div>
+      <div class="drilldown-summary">Формула: Выручка <strong>${fmtRub(data.kpi.revenue)}</strong> − Себестоимость FIFO <strong>${fmtRub(data.kpi.fifo_cogs)}</strong> − Расходы <strong>${fmtRub(data.kpi.expenses_total)}</strong> = <strong>${fmtRub(data.kpi.net_profit)}</strong> (маржа ${fmtPct(data.kpi.margin_pct)}).</div>
       <div class="table-wrap"><table><thead><tr><th>Дата</th><th>Операция</th><th class="num">Выручка</th><th class="num">FIFO</th><th class="num">Расходы</th><th class="num">Прибыль</th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="muted">Операций нет.</td></tr>'}</tbody></table></div>`;
   } else if (kind === "cogs") {
     titleEl.textContent = `Расшифровка себестоимости FIFO: ${fmtRub(data.kpi.fifo_cogs)}`;
-    subEl.textContent = `Все партионные списания и возвраты в сток за ${periodLabel}`;
+    subEl.textContent = `Все партионные списания и возвраты на склад за ${periodLabel}`;
     const rows = [];
     for (const s of data.sales_detail) {
       for (const sl of s.fifo_slices) {
@@ -587,11 +731,11 @@ function openKpiDrilldown(kind) {
       }
     }
     bodyEl.innerHTML = `
-      <div class="drilldown-summary">FIFO рассчитывается по всей хронологии операций; фильтр периода выбирает только готовые строки <code>fifo_allocations</code>. Итого: <strong>${fmtRub(data.kpi.fifo_cogs)}</strong>.</div>
+      <div class="drilldown-summary">FIFO рассчитывается по всей хронологии поставок и продаж; фильтр периода выбирает уже сохранённые списания по партиям. Итого: <strong>${fmtRub(data.kpi.fifo_cogs)}</strong>.</div>
       <div class="table-wrap"><table><thead><tr><th>Дата оп.</th><th>Операция</th><th>Источник</th><th class="num">Кол-во</th><th class="num">Цена/шт.</th><th class="num">Сумма</th></tr></thead><tbody>${rows.join("") || '<tr><td colspan="6" class="muted">Списаний нет.</td></tr>'}</tbody></table></div>`;
   } else if (kind === "expenses") {
-    titleEl.textContent = `Журнал расходов (financial_transactions): ${fmtRub(data.kpi.expenses_total)}`;
-    subEl.textContent = `Построчные записи Ledger за период ${periodLabel}`;
+    titleEl.textContent = `Журнал расходов маркетплейсов: ${fmtRub(data.kpi.expenses_total)}`;
+    subEl.textContent = `Построчная расшифровка всех удержаний за период ${periodLabel}`;
     const rows = data.expense_transactions
       .map((tx) => `
         <tr>
@@ -606,8 +750,8 @@ function openKpiDrilldown(kind) {
     const revNum = Number(data.kpi.revenue);
     const loadPct = revNum > 0 ? (Number(data.kpi.expenses_total) * 100) / revNum : 0;
     bodyEl.innerHTML = `
-      <div class="drilldown-summary">Общая нагрузка расходов: <strong>${fmtRub(data.kpi.expenses_total)}</strong> (<strong>${fmtPct(loadPct)}</strong> от выручки). Каждый тип расхода хранится отдельной строкой, поэтому новые сборы МП не требуют миграций БД.</div>
-      <div class="table-wrap"><table><thead><tr><th>ID</th><th>Дата</th><th>МП</th><th>Товар</th><th>Категория</th><th class="num">Сумма</th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="muted">Расходов нет.</td></tr>'}</tbody></table></div>`;
+      <div class="drilldown-summary">Общая нагрузка расходов: <strong>${fmtRub(data.kpi.expenses_total)}</strong> (<strong>${fmtPct(loadPct)}</strong> от выручки). Каждый тип расхода фиксируется отдельной строкой для прозрачности и простого добавления новых сборов площадок.</div>
+      <div class="table-wrap"><table><thead><tr><th>Запись</th><th>Дата</th><th>МП</th><th>Товар</th><th>Категория</th><th class="num">Сумма</th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="muted">Расходов нет.</td></tr>'}</tbody></table></div>`;
   } else if (kind === "inventory") {
     titleEl.textContent = `Остатки на складе: ${fmtRub(data.kpi.inventory_value)}`;
     subEl.textContent = `Активные партии на конец даты ${fmtDate(data.accounting_invariant.as_of_date)}`;
@@ -625,32 +769,96 @@ function openKpiDrilldown(kind) {
       .join("");
     const inv = data.accounting_invariant;
     bodyEl.innerHTML = `
-      <div class="drilldown-summary">Баланс: Закупки <strong>${fmtRub(inv.total_purchased)}</strong> = кумулятивный COGS <strong>${fmtRub(inv.total_cogs_cumulative)}</strong> + Остатки <strong>${fmtRub(inv.inventory_value_as_of)}</strong> (расхождение: ${fmtRub(inv.discrepancy)}).</div>
+      <div class="drilldown-summary">Баланс: Закупки <strong>${fmtRub(inv.total_purchased)}</strong> = Себестоимость проданного <strong>${fmtRub(inv.total_cogs_cumulative)}</strong> + Остатки <strong>${fmtRub(inv.inventory_value_as_of)}</strong> (расхождение: ${fmtRub(inv.discrepancy)}).</div>
       <div class="table-wrap"><table><thead><tr><th>Партия</th><th>Дата</th><th>Товар</th><th class="num">Остаток</th><th class="num">Цена/шт.</th><th class="num">Стоимость</th></tr></thead><tbody>${rows || '<tr><td colspan="6" class="muted">Все партии полностью распроданы.</td></tr>'}</tbody></table></div>`;
   }
 
   openModal("modal-drilldown");
 }
 
-function updateSaleFormMode() {
-  const modeInput = document.querySelector('input[name="operation_type"]:checked');
-  const isReturn = modeInput && modeInput.value === "return";
-  document.getElementById("field-return-logistics").classList.toggle("hidden", !isReturn);
-  document.getElementById("field-return-restock").classList.toggle("hidden", !isReturn);
-  document.getElementById("field-commission").classList.toggle("hidden", isReturn);
-  document.getElementById("field-logistics").classList.toggle("hidden", isReturn);
-  document.getElementById("field-ads").classList.toggle("hidden", isReturn);
-  document.getElementById("btn-submit-sale").textContent = isReturn
-    ? "Оформить возврат и пересчитать FIFO"
-    : "Сохранить и пересчитать FIFO";
+function openReceiptModal(receiptToEdit = null) {
+  const form = document.getElementById("form-receipt");
+  const titleEl = document.getElementById("modal-receipt-title");
+  const errEl = document.getElementById("receipt-error");
+  errEl.classList.add("hidden");
+
+  if (receiptToEdit) {
+    state.editingReceiptId = receiptToEdit.lot_id;
+    titleEl.textContent = `Редактировать поступление #${receiptToEdit.lot_id}`;
+    form.received_date.value = receiptToEdit.received_date;
+    form.product_name.value = receiptToEdit.product_name;
+    form.quantity.value = receiptToEdit.quantity;
+    form.unit_cost.value = Number(receiptToEdit.unit_cost);
+    document.getElementById("btn-submit-receipt").textContent = "Сохранить изменения";
+  } else {
+    state.editingReceiptId = null;
+    titleEl.textContent = "Добавить поступление товара";
+    form.received_date.value = "2026-12-02";
+    form.product_name.value = "Товар А";
+    form.quantity.value = 2;
+    form.unit_cost.value = 500;
+    document.getElementById("btn-submit-receipt").textContent = "Сохранить и пересчитать";
+  }
+  updateReceiptLiveValidation();
+  openModal("modal-receipt");
+}
+
+function openSaleModal(saleToEdit = null) {
+  const form = document.getElementById("form-sale");
+  const titleEl = document.getElementById("modal-sale-title");
+  const errEl = document.getElementById("sale-error");
+  errEl.classList.add("hidden");
+
+  if (saleToEdit) {
+    state.editingSaleId = saleToEdit.sale_id;
+    titleEl.textContent = `Редактировать операцию #${saleToEdit.sale_id}`;
+    form.querySelector(`input[name="operation_type"][value="${saleToEdit.operation_type}"]`).checked = true;
+    form.sale_date.value = saleToEdit.sale_date;
+    form.marketplace.value = saleToEdit.marketplace;
+    form.product_name.value = saleToEdit.product_name;
+    form.quantity.value = saleToEdit.quantity;
+    form.unit_price.value = Number(saleToEdit.unit_price);
+    form.commission.value = Number(saleToEdit.expenses.commission);
+    form.logistics.value = Number(saleToEdit.expenses.logistics);
+    form.return_logistics.value = Number(saleToEdit.expenses.return_logistics);
+    form.ads.value = Number(saleToEdit.expenses.ads);
+    form.return_restock.checked = Boolean(saleToEdit.return_restock);
+  } else {
+    state.editingSaleId = null;
+    titleEl.textContent = "Добавить продажу или возврат";
+    form.querySelector('input[name="operation_type"][value="sale"]').checked = true;
+    form.sale_date.value = "2026-12-08";
+    form.marketplace.value = "Ozon";
+    form.product_name.value = "Товар А";
+    form.quantity.value = 1;
+    form.unit_price.value = 1500;
+    form.commission.value = 160;
+    form.logistics.value = 70;
+    form.return_logistics.value = 120;
+    form.ads.value = 80;
+    form.return_restock.checked = true;
+  }
+  updateSaleFormModeAndValidation();
+  openModal("modal-sale");
+}
+
+function openDeleteConfirm(type, id, description) {
+  state.pendingDelete = { type, id };
+  document.getElementById("modal-confirm-text").textContent = description;
+  document.getElementById("confirm-error").classList.add("hidden");
+  document.getElementById("btn-confirm-delete").disabled = false;
+  openModal("modal-confirm");
 }
 
 async function reloadAll() {
   const qs = buildPeriodQuery();
-  const [dashboard, sqlReport] = await Promise.all([
+  const requests = [
     fetchJson(`/api/dashboard${qs}`),
     fetchJson(`/api/sql-report${qs}`),
-  ]);
+    qs ? fetchJson("/api/dashboard") : Promise.resolve(null),
+  ];
+  const [dashboard, sqlReport, fullDash] = await Promise.all(requests);
+  state.fullDashboard = fullDash || dashboard;
   renderDashboard(dashboard);
   renderSqlReport(sqlReport);
 }
@@ -663,7 +871,18 @@ function closeModal(id) {
   document.getElementById(id).classList.add("hidden");
 }
 
+function closeTopModal() {
+  const openBackdrops = Array.from(document.querySelectorAll(".modal-backdrop:not(.hidden)"));
+  if (openBackdrops.length > 0) {
+    openBackdrops[openBackdrops.length - 1].classList.add("hidden");
+  }
+}
+
 function initEvents() {
+  document.addEventListener("keydown", (evt) => {
+    if (evt.key === "Escape") closeTopModal();
+  });
+
   document.getElementById("btn-apply-filter").addEventListener("click", async () => {
     state.dateFrom = document.getElementById("date-from").value;
     state.dateTo = document.getElementById("date-to").value;
@@ -717,20 +936,16 @@ function initEvents() {
     if (state.lastDashboard) renderDashboard(state.lastDashboard);
   });
 
-  document.getElementById("btn-open-receipt").addEventListener("click", () => {
-    document.getElementById("receipt-error").classList.add("hidden");
-    openModal("modal-receipt");
-  });
+  document.getElementById("btn-open-receipt").addEventListener("click", () => openReceiptModal(null));
+  document.getElementById("btn-open-sale").addEventListener("click", () => openSaleModal(null));
 
-  document.getElementById("btn-open-sale").addEventListener("click", () => {
-    document.getElementById("sale-error").classList.add("hidden");
-    updateSaleFormMode();
-    openModal("modal-sale");
-  });
+  const receiptForm = document.getElementById("form-receipt");
+  receiptForm.addEventListener("input", updateReceiptLiveValidation);
+  receiptForm.addEventListener("change", updateReceiptLiveValidation);
 
-  document.querySelectorAll('input[name="operation_type"]').forEach((radio) => {
-    radio.addEventListener("change", updateSaleFormMode);
-  });
+  const saleForm = document.getElementById("form-sale");
+  saleForm.addEventListener("input", updateSaleFormModeAndValidation);
+  saleForm.addEventListener("change", updateSaleFormModeAndValidation);
 
   document.querySelectorAll("[data-close-modal]").forEach((btn) => {
     btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
@@ -742,14 +957,19 @@ function initEvents() {
     });
   });
 
-  document.getElementById("form-receipt").addEventListener("submit", async (evt) => {
+  receiptForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
     const errEl = document.getElementById("receipt-error");
+    const submitBtn = document.getElementById("btn-submit-receipt");
     errEl.classList.add("hidden");
+    submitBtn.disabled = true;
     const fd = new FormData(evt.target);
+    const isEdit = state.editingReceiptId !== null;
+    const url = isEdit ? `/api/receipts/${state.editingReceiptId}` : "/api/receipts";
+    const method = isEdit ? "PUT" : "POST";
     try {
-      const res = await fetchJson("/api/receipts", {
-        method: "POST",
+      const res = await fetchJson(url, {
+        method,
         body: JSON.stringify({
           received_date: fd.get("received_date"),
           product_name: fd.get("product_name"),
@@ -758,6 +978,7 @@ function initEvents() {
         }),
       });
       closeModal("modal-receipt");
+      state.editingReceiptId = null;
       state.dateFrom = "";
       state.dateTo = "";
       await reloadAll();
@@ -765,19 +986,26 @@ function initEvents() {
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove("hidden");
+    } finally {
+      submitBtn.disabled = false;
     }
   });
 
-  document.getElementById("form-sale").addEventListener("submit", async (evt) => {
+  saleForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
     const errEl = document.getElementById("sale-error");
+    const submitBtn = document.getElementById("btn-submit-sale");
     errEl.classList.add("hidden");
+    submitBtn.disabled = true;
     const fd = new FormData(evt.target);
     const opType = fd.get("operation_type") || "sale";
     const isReturn = opType === "return";
+    const isEdit = state.editingSaleId !== null;
+    const url = isEdit ? `/api/sales/${state.editingSaleId}` : "/api/sales";
+    const method = isEdit ? "PUT" : "POST";
     try {
-      const res = await fetchJson("/api/sales", {
-        method: "POST",
+      const res = await fetchJson(url, {
+        method,
         body: JSON.stringify({
           sale_date: fd.get("sale_date"),
           marketplace: fd.get("marketplace"),
@@ -793,6 +1021,7 @@ function initEvents() {
         }),
       });
       closeModal("modal-sale");
+      state.editingSaleId = null;
       state.dateFrom = "";
       state.dateTo = "";
       await reloadAll();
@@ -800,6 +1029,30 @@ function initEvents() {
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove("hidden");
+    } finally {
+      updateSaleFormModeAndValidation();
+    }
+  });
+
+  document.getElementById("btn-confirm-delete").addEventListener("click", async () => {
+    if (!state.pendingDelete) return;
+    const { type, id } = state.pendingDelete;
+    const errEl = document.getElementById("confirm-error");
+    const btn = document.getElementById("btn-confirm-delete");
+    errEl.classList.add("hidden");
+    btn.disabled = true;
+    const url = type === "receipt" ? `/api/receipts/${id}` : `/api/sales/${id}`;
+    try {
+      const res = await fetchJson(url, { method: "DELETE" });
+      closeModal("modal-confirm");
+      state.pendingDelete = null;
+      await reloadAll();
+      showToast(res.message, "ok");
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -840,6 +1093,32 @@ function initEvents() {
   });
 
   document.getElementById("tbody-sales").addEventListener("click", (evt) => {
+    const editBtn = evt.target.closest("[data-edit-sale]");
+    if (editBtn) {
+      evt.stopPropagation();
+      const saleId = Number(editBtn.dataset.editSale);
+      const item = (state.fullDashboard || state.lastDashboard).sales_detail.find(
+        (s) => s.sale_id === saleId
+      );
+      if (item) openSaleModal(item);
+      return;
+    }
+    const delBtn = evt.target.closest("[data-delete-sale]");
+    if (delBtn) {
+      evt.stopPropagation();
+      const saleId = Number(delBtn.dataset.deleteSale);
+      const item = (state.fullDashboard || state.lastDashboard).sales_detail.find(
+        (s) => s.sale_id === saleId
+      );
+      if (item) {
+        openDeleteConfirm(
+          "sale",
+          saleId,
+          `Удалить операцию #${saleId} (${item.operation_type === "return" ? "возврат" : "продажа"}, ${item.marketplace}, ${item.product_name}, ${item.quantity} шт. от ${fmtDate(item.sale_date)})? Если на неё опирается возврат, удаление будет заблокировано.`
+        );
+      }
+      return;
+    }
     const row = evt.target.closest(".sale-row");
     if (!row) return;
     const saleId = Number(row.dataset.saleId);
@@ -853,6 +1132,32 @@ function initEvents() {
       state.expandedSales.add(saleId);
       detail.classList.remove("hidden");
       row.lastElementChild.textContent = "▲";
+    }
+  });
+
+  document.getElementById("tbody-receipts").addEventListener("click", (evt) => {
+    const editBtn = evt.target.closest("[data-edit-receipt]");
+    if (editBtn) {
+      const lotId = Number(editBtn.dataset.editReceipt);
+      const item = (state.fullDashboard || state.lastDashboard).receipts.find(
+        (r) => r.lot_id === lotId
+      );
+      if (item) openReceiptModal(item);
+      return;
+    }
+    const delBtn = evt.target.closest("[data-delete-receipt]");
+    if (delBtn) {
+      const lotId = Number(delBtn.dataset.deleteReceipt);
+      const item = (state.fullDashboard || state.lastDashboard).receipts.find(
+        (r) => r.lot_id === lotId
+      );
+      if (item) {
+        openDeleteConfirm(
+          "receipt",
+          lotId,
+          `Удалить поступление #${lotId} (${item.product_name}, ${item.quantity} шт. по ${fmtRub(item.unit_cost)} от ${fmtDate(item.received_date)})? Если партия уже нужна проведённым продажам, система откатит удаление.`
+        );
+      }
     }
   });
 
