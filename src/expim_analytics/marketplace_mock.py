@@ -10,7 +10,8 @@ from decimal import Decimal
 from typing import Protocol
 
 from expim_analytics.analytics import add_sale
-from expim_analytics.models import DemoSyncResponse, SaleCreate
+from expim_analytics.models import BackdatedUpdateResponse, DemoSyncResponse, SaleCreate
+from expim_analytics.money import kopeks_to_rub
 
 
 class MarketplaceAdapter(Protocol):
@@ -137,4 +138,120 @@ def run_idempotent_demo_sync(
         external_event_id=external_id,
         payload_hash=payload_hash,
         message=inserted_message,
+    )
+
+
+def run_backdated_wb_correction(conn: sqlite3.Connection) -> BackdatedUpdateResponse:
+    """Имитирует перерасчёт логистики Wildberries задним числом по продаже 06.12.
+
+    Демонстрирует скользящее окно пересверки (Sliding Re-sync Window):
+    при изменении payload_hash обновляет строку в financial_transactions,
+    при повторном запуске с тем же хэшем пропускает дубль.
+    """
+    external_event_id: str = "seed-wb-0612-a:logistics"
+    new_amount_kopeks: int = 18_000  # 180.00 ₽ вместо 50.00 ₽
+    correction_payload: dict[str, object] = {
+        "external_event_id": external_event_id,
+        "sale_external_id": "seed-wb-0612-a",
+        "occurred_at": "2026-12-06",
+        "category": "logistics",
+        "amount_rub": "180.00",
+        "reason": "Перерасчёт габаритов упаковки WB (задним числом)",
+    }
+    canonical_json: str = json.dumps(correction_payload, sort_keys=True, ensure_ascii=False)
+    payload_hash: str = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+    existing_tx: sqlite3.Row | None = conn.execute(
+        """
+        SELECT id, amount_kopeks
+        FROM financial_transactions
+        WHERE marketplace = 'WB' AND external_event_id = ? AND category = 'logistics'
+        """,
+        (external_event_id,),
+    ).fetchone()
+    if existing_tx is None:
+        raise ValueError(
+            "Исходная строка логистики WB (seed-wb-0612-a) не найдена. Сбросьте базу к эталону."
+        )
+
+    old_amount_kopeks: int = int(existing_tx["amount_kopeks"])
+    existing_raw: sqlite3.Row | None = conn.execute(
+        """
+        SELECT payload_hash
+        FROM raw_marketplace_events
+        WHERE marketplace = 'WB' AND event_type = 'finance_correction' AND external_id = ?
+        """,
+        (external_event_id,),
+    ).fetchone()
+
+    if existing_raw is not None and str(existing_raw["payload_hash"]) == payload_hash:
+        dup_msg: str = (
+            f"Корректировка {external_event_id} уже применена ранее "
+            f"(payload_hash совпал, повторно не пересчитана)."
+        )
+        conn.execute(
+            """
+            INSERT INTO sync_runs (
+                marketplace, stream, status,
+                records_fetched, records_upserted, records_skipped_duplicate, message
+            ) VALUES ('WB', 'finance_resync_window', 'success', 1, 0, 1, ?)
+            """,
+            (dup_msg,),
+        )
+        conn.commit()
+        return BackdatedUpdateResponse(
+            status="skipped_duplicate",
+            external_event_id=external_event_id,
+            payload_hash=payload_hash,
+            old_amount=kopeks_to_rub(old_amount_kopeks),
+            new_amount=kopeks_to_rub(old_amount_kopeks),
+            delta=Decimal("0.00"),
+            message=dup_msg,
+        )
+
+    conn.execute(
+        """
+        INSERT INTO raw_marketplace_events (
+            marketplace, event_type, external_id, payload_hash, payload_json
+        ) VALUES ('WB', 'finance_correction', ?, ?, ?)
+        ON CONFLICT (marketplace, event_type, external_id) DO UPDATE SET
+            payload_hash = excluded.payload_hash,
+            payload_json = excluded.payload_json,
+            fetched_at = datetime('now')
+        """,
+        (external_event_id, payload_hash, canonical_json),
+    )
+    conn.execute(
+        """
+        UPDATE financial_transactions
+        SET amount_kopeks = ?
+        WHERE id = ?
+        """,
+        (new_amount_kopeks, int(existing_tx["id"])),
+    )
+
+    delta_kopeks: int = new_amount_kopeks - old_amount_kopeks
+    msg: str = (
+        f"WB пересчитал логистику продажи 06.12 задним числом: "
+        f"{kopeks_to_rub(old_amount_kopeks)} ₽ → {kopeks_to_rub(new_amount_kopeks)} ₽ "
+        f"(дельта +{kopeks_to_rub(delta_kopeks)} ₽). Прибыль обновлена."
+    )
+    conn.execute(
+        """
+        INSERT INTO sync_runs (
+            marketplace, stream, status,
+            records_fetched, records_upserted, records_skipped_duplicate, message
+        ) VALUES ('WB', 'finance_resync_window', 'success', 1, 1, 0, ?)
+        """,
+        (msg,),
+    )
+    conn.commit()
+    return BackdatedUpdateResponse(
+        status="updated_backdated",
+        external_event_id=external_event_id,
+        payload_hash=payload_hash,
+        old_amount=kopeks_to_rub(old_amount_kopeks),
+        new_amount=kopeks_to_rub(new_amount_kopeks),
+        delta=kopeks_to_rub(delta_kopeks),
+        message=msg,
     )

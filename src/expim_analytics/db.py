@@ -41,10 +41,12 @@ CREATE TABLE IF NOT EXISTS sales (
     marketplace         TEXT NOT NULL CHECK (marketplace IN ('Ozon', 'WB')),
     product_id          INTEGER NOT NULL REFERENCES products (id) ON DELETE CASCADE,
     external_order_id   TEXT UNIQUE,
+    operation_type      TEXT NOT NULL DEFAULT 'sale' CHECK (operation_type IN ('sale', 'return')),
+    return_restock      INTEGER NOT NULL DEFAULT 1 CHECK (return_restock IN (0, 1)),
     sale_date           TEXT NOT NULL,
     quantity            INTEGER NOT NULL CHECK (quantity > 0),
     unit_price_kopeks   INTEGER NOT NULL CHECK (unit_price_kopeks >= 0),
-    revenue_kopeks      INTEGER NOT NULL CHECK (revenue_kopeks >= 0)
+    revenue_kopeks      INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_sales_period
@@ -57,7 +59,7 @@ CREATE TABLE IF NOT EXISTS fifo_allocations (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     sale_id             INTEGER NOT NULL REFERENCES sales (id) ON DELETE CASCADE,
     lot_id              INTEGER NOT NULL REFERENCES stock_lots (id) ON DELETE CASCADE,
-    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    quantity            INTEGER NOT NULL CHECK (quantity != 0),
     unit_cost_kopeks    INTEGER NOT NULL CHECK (unit_cost_kopeks >= 0),
     UNIQUE (sale_id, lot_id)
 );
@@ -114,10 +116,42 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _needs_schema_rebuild(conn: sqlite3.Connection) -> bool:
+    """Проверяет, соответствует ли существующая SQLite-таблица sales актуальной схеме."""
+    table_row: sqlite3.Row | None = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sales'"
+    ).fetchone()
+    if table_row is None:
+        return False
+    columns: list[sqlite3.Row] = conn.execute("PRAGMA table_info(sales)").fetchall()
+    column_names: set[str] = {str(col["name"]) for col in columns}
+    return "operation_type" not in column_names or "return_restock" not in column_names
+
+
+def _drop_all_tables(conn: sqlite3.Connection) -> None:
+    """Удаляет таблицы старой схемы для чистого пересоздания."""
+    conn.executescript(
+        """
+        PRAGMA foreign_keys = OFF;
+        DROP TABLE IF EXISTS fifo_allocations;
+        DROP TABLE IF EXISTS financial_transactions;
+        DROP TABLE IF EXISTS sales;
+        DROP TABLE IF EXISTS stock_lots;
+        DROP TABLE IF EXISTS marketplace_listings;
+        DROP TABLE IF EXISTS raw_marketplace_events;
+        DROP TABLE IF EXISTS sync_runs;
+        DROP TABLE IF EXISTS products;
+        PRAGMA foreign_keys = ON;
+        """
+    )
+
+
 def init_db(db_path: Path) -> None:
     """Создаёт схему таблиц и заполняет эталонные данные ТЗ, если БД ещё пуста."""
     conn: sqlite3.Connection = connect_db(db_path)
     try:
+        if _needs_schema_rebuild(conn):
+            _drop_all_tables(conn)
         conn.executescript(SCHEMA_SQL)
         row: sqlite3.Row | None = conn.execute("SELECT COUNT(*) AS cnt FROM products").fetchone()
         product_count: int = int(row["cnt"]) if row is not None else 0

@@ -15,10 +15,12 @@ from expim_analytics.models import (
     AccountingInvariant,
     DashboardResponse,
     ExpenseCategoryItem,
+    ExpenseTransactionItem,
     FifoSliceItem,
     InventoryLotItem,
     KpiSummary,
     MarketplacePerformanceItem,
+    OperationType,
     PeriodRange,
     ProductPerformanceItem,
     ReceiptCreate,
@@ -40,6 +42,7 @@ from expim_analytics.money import (
 CATEGORY_LABELS: dict[str, str] = {
     "commission": "Комиссия МП",
     "logistics": "Логистика",
+    "return_logistics": "Обратная логистика",
     "ads": "Реклама",
     "storage": "Хранение",
     "penalty": "Штрафы",
@@ -104,25 +107,30 @@ def add_sale(
     *,
     external_order_id: str | None = None,
 ) -> int:
-    """Добавляет продажу с расходами и пересчитывает FIFO в одной атомарной транзакции."""
+    """Добавляет продажу или возврат с расходами и пересчитывает FIFO в одной транзакции."""
     try:
         product_id: int = _get_or_create_product(conn, payload.product_name)
         order_key: str = external_order_id or f"manual-{uuid4().hex[:12]}"
         sale_date_str: str = payload.sale_date.isoformat()
         unit_price_kopeks: int = rub_to_kopeks(payload.unit_price)
-        revenue_kopeks: int = payload.quantity * unit_price_kopeks
+        gross_revenue_kopeks: int = payload.quantity * unit_price_kopeks
+        revenue_kopeks: int = (
+            gross_revenue_kopeks if payload.operation_type == "sale" else -gross_revenue_kopeks
+        )
 
         cursor: sqlite3.Cursor = conn.execute(
             """
             INSERT INTO sales (
-                marketplace, product_id, external_order_id, sale_date,
-                quantity, unit_price_kopeks, revenue_kopeks
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                marketplace, product_id, external_order_id, operation_type, return_restock,
+                sale_date, quantity, unit_price_kopeks, revenue_kopeks
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.marketplace,
                 product_id,
                 order_key,
+                payload.operation_type,
+                int(payload.return_restock),
                 sale_date_str,
                 payload.quantity,
                 unit_price_kopeks,
@@ -130,12 +138,13 @@ def add_sale(
             ),
         )
         if cursor.lastrowid is None:
-            raise RuntimeError("Не удалось сохранить продажу")
+            raise RuntimeError("Не удалось сохранить операцию")
         sale_id: int = cursor.lastrowid
 
         expense_items: list[tuple[str, int]] = [
             ("commission", rub_to_kopeks(payload.commission)),
             ("logistics", rub_to_kopeks(payload.logistics)),
+            ("return_logistics", rub_to_kopeks(payload.return_logistics)),
             ("ads", rub_to_kopeks(payload.ads)),
         ]
         for category, amount_kopeks in expense_items:
@@ -293,6 +302,8 @@ def get_dashboard(
             s.id AS sale_id,
             s.sale_date AS sale_date,
             s.marketplace AS marketplace,
+            s.operation_type AS operation_type,
+            s.return_restock AS return_restock,
             s.product_id AS product_id,
             p.name AS product_name,
             s.quantity AS quantity,
@@ -359,10 +370,12 @@ def get_dashboard(
 
     # Агрегация KPI, товаров, маркетплейсов и структуры расходов
     total_units: int = 0
+    total_returns_units: int = 0
     total_revenue_kopeks: int = 0
     total_cogs_kopeks: int = 0
     total_comm_kopeks: int = 0
     total_log_kopeks: int = 0
+    total_ret_log_kopeks: int = 0
     total_ads_kopeks: int = 0
     total_expenses_kopeks: int = 0
     expense_totals_by_cat: dict[str, int] = defaultdict(int)
@@ -375,8 +388,12 @@ def get_dashboard(
         sid = int(row["sale_id"])
         pid: int = int(row["product_id"])
         mp: str = str(row["marketplace"])
+        op_type_raw: str = str(row["operation_type"])
+        op_type: OperationType = "return" if op_type_raw == "return" else "sale"
+        return_restock: bool = bool(int(row["return_restock"]))
         pname: str = str(row["product_name"])
         qty: int = int(row["quantity"])
+        signed_qty: int = qty if op_type == "sale" else -qty
         unit_price_k: int = int(row["unit_price_kopeks"])
         rev_k: int = int(row["revenue_kopeks"])
         cogs_k: int = cogs_by_sale[sid]
@@ -384,18 +401,24 @@ def get_dashboard(
         cat_map: dict[str, int] = expenses_by_sale_cat[sid]
         comm_k: int = cat_map.get("commission", 0)
         log_k: int = cat_map.get("logistics", 0)
+        ret_log_k: int = cat_map.get("return_logistics", 0)
         ads_k: int = cat_map.get("ads", 0)
         other_k: int = sum(
-            val for cat, val in cat_map.items() if cat not in {"commission", "logistics", "ads"}
+            val
+            for cat, val in cat_map.items()
+            if cat not in {"commission", "logistics", "return_logistics", "ads"}
         )
-        exp_total_k: int = comm_k + log_k + ads_k + other_k
+        exp_total_k: int = comm_k + log_k + ret_log_k + ads_k + other_k
         profit_k: int = rev_k - cogs_k - exp_total_k
 
-        total_units += qty
+        total_units += signed_qty
+        if op_type == "return":
+            total_returns_units += qty
         total_revenue_kopeks += rev_k
         total_cogs_kopeks += cogs_k
         total_comm_kopeks += comm_k
         total_log_kopeks += log_k
+        total_ret_log_kopeks += ret_log_k
         total_ads_kopeks += ads_k
         total_expenses_kopeks += exp_total_k
 
@@ -403,18 +426,18 @@ def get_dashboard(
             expense_totals_by_cat[cat_name] += val
 
         p_bucket: dict[str, int] = prod_acc[pid]
-        p_bucket["units"] += qty
+        p_bucket["units"] += signed_qty
         p_bucket["rev"] += rev_k
         p_bucket["cogs"] += cogs_k
         p_bucket["exp"] += exp_total_k
         p_bucket["profit"] += profit_k
 
         m_bucket: dict[str, int] = mp_acc[mp]
-        m_bucket["units"] += qty
+        m_bucket["units"] += signed_qty
         m_bucket["rev"] += rev_k
         m_bucket["cogs"] += cogs_k
         m_bucket["comm"] += comm_k
-        m_bucket["log"] += log_k
+        m_bucket["log"] += log_k + ret_log_k
         m_bucket["ads"] += ads_k
         m_bucket["exp"] += exp_total_k
         m_bucket["profit"] += profit_k
@@ -424,6 +447,8 @@ def get_dashboard(
                 sale_id=sid,
                 sale_date=date.fromisoformat(str(row["sale_date"])),
                 marketplace=mp,
+                operation_type=op_type,
+                return_restock=return_restock,
                 product_name=pname,
                 quantity=qty,
                 unit_price=kopeks_to_rub(unit_price_k),
@@ -432,6 +457,7 @@ def get_dashboard(
                 expenses=SaleExpenseBreakdown(
                     commission=kopeks_to_rub(comm_k),
                     logistics=kopeks_to_rub(log_k),
+                    return_logistics=kopeks_to_rub(ret_log_k),
                     ads=kopeks_to_rub(ads_k),
                     other=kopeks_to_rub(other_k),
                     total=kopeks_to_rub(exp_total_k),
@@ -445,11 +471,13 @@ def get_dashboard(
     total_profit_kopeks: int = total_revenue_kopeks - total_cogs_kopeks - total_expenses_kopeks
     kpi: KpiSummary = KpiSummary(
         units_sold=total_units,
+        returns_units=total_returns_units,
         revenue=kopeks_to_rub(total_revenue_kopeks),
         fifo_cogs=kopeks_to_rub(total_cogs_kopeks),
         expenses_total=kopeks_to_rub(total_expenses_kopeks),
         commission_total=kopeks_to_rub(total_comm_kopeks),
         logistics_total=kopeks_to_rub(total_log_kopeks),
+        return_logistics_total=kopeks_to_rub(total_ret_log_kopeks),
         ads_total=kopeks_to_rub(total_ads_kopeks),
         net_profit=kopeks_to_rub(total_profit_kopeks),
         margin_pct=calc_margin_pct(total_profit_kopeks, total_revenue_kopeks),
@@ -499,7 +527,7 @@ def get_dashboard(
         )
     by_marketplace.sort(key=lambda item: item.net_profit, reverse=True)
 
-    ordered_cats: list[str] = ["commission", "ads", "logistics"]
+    ordered_cats: list[str] = ["commission", "ads", "logistics", "return_logistics"]
     for cat in sorted(expense_totals_by_cat.keys()):
         if cat not in ordered_cats:
             ordered_cats.append(cat)
@@ -517,6 +545,37 @@ def get_dashboard(
                 share_pct=calc_share_pct(amount_k, total_expenses_kopeks),
             )
         )
+
+    tx_rows: list[sqlite3.Row] = conn.execute(
+        """
+        SELECT
+            ft.id AS tx_id,
+            ft.occurred_at AS occurred_at,
+            ft.marketplace AS marketplace,
+            p.name AS product_name,
+            ft.sale_id AS sale_id,
+            ft.category AS category,
+            ft.amount_kopeks AS amount_kopeks
+        FROM financial_transactions AS ft
+        LEFT JOIN products AS p ON p.id = ft.product_id
+        WHERE ft.occurred_at >= ? AND ft.occurred_at <= ?
+        ORDER BY ft.occurred_at ASC, ft.id ASC
+        """,
+        (start_iso, end_iso),
+    ).fetchall()
+    expense_transactions: list[ExpenseTransactionItem] = [
+        ExpenseTransactionItem(
+            tx_id=int(trow["tx_id"]),
+            occurred_at=date.fromisoformat(str(trow["occurred_at"])),
+            marketplace=str(trow["marketplace"]),
+            product_name=str(trow["product_name"]) if trow["product_name"] is not None else None,
+            sale_id=int(trow["sale_id"]) if trow["sale_id"] is not None else None,
+            category=str(trow["category"]),
+            category_label=CATEGORY_LABELS.get(str(trow["category"]), str(trow["category"])),
+            amount=kopeks_to_rub(int(trow["amount_kopeks"])),
+        )
+        for trow in tx_rows
+    ]
 
     receipt_rows: list[sqlite3.Row] = conn.execute(
         """
@@ -577,6 +636,7 @@ def get_dashboard(
         by_product=by_product,
         by_marketplace=by_marketplace,
         expense_breakdown=expense_breakdown,
+        expense_transactions=expense_transactions,
         inventory_lots=inventory_lots,
         sales_detail=sales_detail,
         receipts=receipts,
@@ -616,6 +676,7 @@ def run_sql_report(
             fifo_cogs_rub=_format_sql_decimal(row["fifo_cogs_rub"]),
             commission_rub=_format_sql_decimal(row["commission_rub"]),
             logistics_rub=_format_sql_decimal(row["logistics_rub"]),
+            return_logistics_rub=_format_sql_decimal(row["return_logistics_rub"]),
             ads_rub=_format_sql_decimal(row["ads_rub"]),
             total_expenses_rub=_format_sql_decimal(row["total_expenses_rub"]),
             net_profit_rub=_format_sql_decimal(row["net_profit_rub"]),

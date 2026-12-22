@@ -29,6 +29,28 @@ class InsufficientStockError(ValueError):
         )
 
 
+class InvalidReturnError(ValueError):
+    """Ошибка возврата: на дату операции нет достаточного объёма продаж."""
+
+    def __init__(
+        self,
+        *,
+        product_name: str,
+        return_date: str,
+        sold_net: int,
+        requested: int,
+    ) -> None:
+        self.product_name: str = product_name
+        self.return_date: str = return_date
+        self.sold_net: int = sold_net
+        self.requested: int = requested
+        formatted_date: str = _format_ru_date(return_date)
+        super().__init__(
+            f"На {formatted_date} по товару «{product_name}» нет достаточного объёма продаж "
+            f"для возврата: продано (нетто) {sold_net} шт., запрошен возврат {requested} шт."
+        )
+
+
 def _format_ru_date(iso_date: str) -> str:
     """Преобразует ISO-дату YYYY-MM-DD в формат ДД.ММ.ГГГГ."""
     try:
@@ -44,6 +66,13 @@ class _LotState:
     received_date: str
     unit_cost_kopeks: int
     remaining_qty: int
+
+
+@dataclass(slots=True)
+class _ConsumedSlice:
+    lot_index: int
+    qty: int
+    unit_cost_kopeks: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,7 +128,7 @@ def recalculate_fifo(conn: sqlite3.Connection) -> None:
 
         sale_rows: list[sqlite3.Row] = conn.execute(
             """
-            SELECT id, sale_date, quantity
+            SELECT id, sale_date, quantity, operation_type, return_restock
             FROM sales
             WHERE product_id = ?
             ORDER BY sale_date ASC, id ASC
@@ -107,32 +136,84 @@ def recalculate_fifo(conn: sqlite3.Connection) -> None:
             (product_id,),
         ).fetchall()
 
+        consumed_stack: list[_ConsumedSlice] = []
+        net_sold_qty: int = 0
+
         for sale in sale_rows:
             sale_id: int = int(sale["id"])
             sale_date: str = str(sale["sale_date"])
-            needed_qty: int = int(sale["quantity"])
+            op_qty: int = int(sale["quantity"])
+            operation_type: str = str(sale["operation_type"])
+            return_restock: bool = bool(int(sale["return_restock"]))
 
-            available_qty: int = sum(
-                lot.remaining_qty for lot in lots if lot.received_date <= sale_date
-            )
-            if available_qty < needed_qty:
-                raise InsufficientStockError(
+            if operation_type == "sale":
+                available_qty: int = sum(
+                    lot.remaining_qty for lot in lots if lot.received_date <= sale_date
+                )
+                if available_qty < op_qty:
+                    raise InsufficientStockError(
+                        product_name=product_name,
+                        sale_date=sale_date,
+                        available=available_qty,
+                        requested=op_qty,
+                    )
+
+                remaining_to_allocate: int = op_qty
+                for lot_idx, lot in enumerate(lots):
+                    if remaining_to_allocate == 0:
+                        break
+                    if lot.received_date > sale_date or lot.remaining_qty == 0:
+                        continue
+                    take_qty: int = min(lot.remaining_qty, remaining_to_allocate)
+                    lot.remaining_qty -= take_qty
+                    remaining_to_allocate -= take_qty
+                    consumed_stack.append(
+                        _ConsumedSlice(
+                            lot_index=lot_idx,
+                            qty=take_qty,
+                            unit_cost_kopeks=lot.unit_cost_kopeks,
+                        )
+                    )
+                    allocations_to_insert.append(
+                        (sale_id, lot.lot_id, take_qty, lot.unit_cost_kopeks)
+                    )
+                net_sold_qty += op_qty
+                continue
+
+            if net_sold_qty < op_qty:
+                raise InvalidReturnError(
                     product_name=product_name,
-                    sale_date=sale_date,
-                    available=available_qty,
-                    requested=needed_qty,
+                    return_date=sale_date,
+                    sold_net=net_sold_qty,
+                    requested=op_qty,
                 )
 
-            remaining_to_allocate: int = needed_qty
-            for lot in lots:
-                if remaining_to_allocate == 0:
-                    break
-                if lot.received_date > sale_date or lot.remaining_qty == 0:
-                    continue
-                take_qty: int = min(lot.remaining_qty, remaining_to_allocate)
-                lot.remaining_qty -= take_qty
-                remaining_to_allocate -= take_qty
-                allocations_to_insert.append((sale_id, lot.lot_id, take_qty, lot.unit_cost_kopeks))
+            net_sold_qty -= op_qty
+            if not return_restock:
+                continue
+
+            remaining_to_restore: int = op_qty
+            restored_by_lot: dict[int, tuple[int, int]] = {}
+            while remaining_to_restore > 0 and consumed_stack:
+                top: _ConsumedSlice = consumed_stack[-1]
+                restore_qty: int = min(top.qty, remaining_to_restore)
+                top.qty -= restore_qty
+                remaining_to_restore -= restore_qty
+                if top.qty == 0:
+                    consumed_stack.pop()
+
+                target_lot: _LotState = lots[top.lot_index]
+                target_lot.remaining_qty += restore_qty
+                prev_qty, _prev_cost = restored_by_lot.get(
+                    target_lot.lot_id, (0, top.unit_cost_kopeks)
+                )
+                restored_by_lot[target_lot.lot_id] = (
+                    prev_qty + restore_qty,
+                    top.unit_cost_kopeks,
+                )
+
+            for lot_id, (restored_qty, unit_cost_k) in restored_by_lot.items():
+                allocations_to_insert.append((sale_id, lot_id, -restored_qty, unit_cost_k))
 
     if allocations_to_insert:
         conn.executemany(

@@ -13,9 +13,10 @@ WITH sale_cogs AS (
 sale_expenses AS (
     SELECT
         ft.sale_id,
-        SUM(CASE WHEN ft.category = 'commission' THEN ft.amount_kopeks ELSE 0 END) AS commission_kopeks,
-        SUM(CASE WHEN ft.category = 'logistics'  THEN ft.amount_kopeks ELSE 0 END) AS logistics_kopeks,
-        SUM(CASE WHEN ft.category = 'ads'        THEN ft.amount_kopeks ELSE 0 END) AS ads_kopeks,
+        SUM(CASE WHEN ft.category = 'commission'       THEN ft.amount_kopeks ELSE 0 END) AS commission_kopeks,
+        SUM(CASE WHEN ft.category = 'logistics'        THEN ft.amount_kopeks ELSE 0 END) AS logistics_kopeks,
+        SUM(CASE WHEN ft.category = 'return_logistics' THEN ft.amount_kopeks ELSE 0 END) AS return_logistics_kopeks,
+        SUM(CASE WHEN ft.category = 'ads'              THEN ft.amount_kopeks ELSE 0 END) AS ads_kopeks,
         SUM(ft.amount_kopeks) AS total_expenses_kopeks
     FROM financial_transactions AS ft
     WHERE ft.sale_id IS NOT NULL
@@ -24,11 +25,12 @@ sale_expenses AS (
 SELECT
     p.name AS product_name,
     s.marketplace AS marketplace,
-    SUM(s.quantity) AS units_sold,
+    SUM(CASE WHEN s.operation_type = 'sale' THEN s.quantity ELSE -s.quantity END) AS units_sold,
     ROUND(SUM(s.revenue_kopeks) / 100.0, 2) AS revenue_rub,
     ROUND(SUM(COALESCE(sc.cogs_kopeks, 0)) / 100.0, 2) AS fifo_cogs_rub,
     ROUND(SUM(COALESCE(se.commission_kopeks, 0)) / 100.0, 2) AS commission_rub,
     ROUND(SUM(COALESCE(se.logistics_kopeks, 0)) / 100.0, 2) AS logistics_rub,
+    ROUND(SUM(COALESCE(se.return_logistics_kopeks, 0)) / 100.0, 2) AS return_logistics_rub,
     ROUND(SUM(COALESCE(se.ads_kopeks, 0)) / 100.0, 2) AS ads_rub,
     ROUND(SUM(COALESCE(se.total_expenses_kopeks, 0)) / 100.0, 2) AS total_expenses_rub,
     ROUND(

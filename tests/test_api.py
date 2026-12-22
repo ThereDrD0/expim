@@ -81,3 +81,63 @@ def test_demo_sync_is_idempotent(client: TestClient) -> None:
     dash = client.get("/api/dashboard").json()
     assert len(dash["sales_detail"]) == 4
     assert dash["last_sync"]["records_skipped_duplicate"] == 1
+
+
+def test_backdated_wb_correction_and_idempotency(client: TestClient) -> None:
+    """Корректировка логистики WB задним числом снижает прибыль 1610 -> 1480 и идемпотентна."""
+    first = client.post("/api/demo-backdated-update")
+    assert first.status_code == 200
+    body1 = first.json()
+    assert body1["status"] == "updated_backdated"
+    assert body1["old_amount"] == "50.00"
+    assert body1["new_amount"] == "180.00"
+    assert body1["delta"] == "130.00"
+
+    dash = client.get("/api/dashboard").json()
+    assert dash["kpi"]["logistics_total"] == "400.00"
+    assert dash["kpi"]["expenses_total"] == "1420.00"
+    assert dash["kpi"]["net_profit"] == "1480.00"
+    assert len(dash["expense_transactions"]) == 9
+
+    second = client.post("/api/demo-backdated-update")
+    assert second.status_code == 200
+    assert second.json()["status"] == "skipped_duplicate"
+
+
+def test_return_endpoint_restocks_and_rejects_excess(client: TestClient) -> None:
+    """POST /api/sales с operation_type='return' работает и отклоняет лишний возврат 422."""
+    ok = client.post(
+        "/api/sales",
+        json={
+            "sale_date": "2026-12-08",
+            "marketplace": "WB",
+            "operation_type": "return",
+            "return_restock": True,
+            "product_name": "Товар А",
+            "quantity": 1,
+            "unit_price": "1500.00",
+            "return_logistics": "120.00",
+        },
+    )
+    assert ok.status_code == 201
+    dash = client.get("/api/dashboard").json()
+    assert dash["kpi"]["revenue"] == "5400.00"
+    assert dash["kpi"]["fifo_cogs"] == "3000.00"
+    assert dash["kpi"]["net_profit"] == "990.00"
+    assert dash["kpi"]["inventory_value"] == "3800.00"
+    assert dash["accounting_invariant"]["is_balanced"] is True
+
+    too_many = client.post(
+        "/api/sales",
+        json={
+            "sale_date": "2026-12-09",
+            "marketplace": "Ozon",
+            "operation_type": "return",
+            "return_restock": True,
+            "product_name": "Товар А",
+            "quantity": 10,
+            "unit_price": "1500.00",
+        },
+    )
+    assert too_many.status_code == 422
+    assert "нет достаточного объёма продаж" in too_many.json()["detail"]

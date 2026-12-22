@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 MarketplaceCode = Literal["Ozon", "WB"]
+OperationType = Literal["sale", "return"]
 
 
 class MoneyModel(BaseModel):
@@ -35,17 +36,21 @@ class ReceiptCreate(BaseModel):
 
 
 class SaleCreate(BaseModel):
-    """Запрос на добавление новой продажи с расходами маркетплейса."""
+    """Запрос на добавление новой продажи или возврата с расходами маркетплейса."""
 
-    sale_date: date = Field(..., description="Дата продажи (YYYY-MM-DD)")
+    sale_date: date = Field(..., description="Дата операции (YYYY-MM-DD)")
     marketplace: MarketplaceCode = Field(..., description="Площадка: Ozon или WB")
+    operation_type: OperationType = Field(default="sale", description="Тип: sale или return")
+    return_restock: bool = Field(
+        default=True,
+        description="Для возврата: вернуть товар в сток (True) или списать в брак (False)",
+    )
     product_name: str = Field(..., min_length=1, max_length=120, description="Название товара")
     quantity: int = Field(..., gt=0, le=1_000_000, description="Количество, шт.")
-    unit_price: Decimal = Field(
-        ..., ge=0, le=Decimal("10000000"), description="Цена продажи за 1 шт."
-    )
+    unit_price: Decimal = Field(..., ge=0, le=Decimal("10000000"), description="Цена за 1 шт., ₽")
     commission: Decimal = Field(default=Decimal("0"), ge=0, le=Decimal("10000000"))
     logistics: Decimal = Field(default=Decimal("0"), ge=0, le=Decimal("10000000"))
+    return_logistics: Decimal = Field(default=Decimal("0"), ge=0, le=Decimal("10000000"))
     ads: Decimal = Field(default=Decimal("0"), ge=0, le=Decimal("10000000"))
 
 
@@ -62,11 +67,13 @@ class KpiSummary(MoneyModel):
     """Ключевые KPI управленческого дашборда."""
 
     units_sold: int
+    returns_units: int
     revenue: Decimal
     fifo_cogs: Decimal
     expenses_total: Decimal
     commission_total: Decimal
     logistics_total: Decimal
+    return_logistics_total: Decimal
     ads_total: Decimal
     net_profit: Decimal
     margin_pct: Decimal
@@ -150,21 +157,24 @@ class FifoSliceItem(MoneyModel):
 
 
 class SaleExpenseBreakdown(MoneyModel):
-    """Детализация расходов конкретной продажи."""
+    """Детализация расходов конкретной продажи или возврата."""
 
     commission: Decimal
     logistics: Decimal
+    return_logistics: Decimal
     ads: Decimal
     other: Decimal
     total: Decimal
 
 
 class SaleDetailItem(MoneyModel):
-    """Полная карточка продажи с расшифровкой FIFO и расходов."""
+    """Полная карточка операции (продажа/возврат) с расшифровкой FIFO и расходов."""
 
     sale_id: int
     sale_date: date
     marketplace: str
+    operation_type: OperationType
+    return_restock: bool
     product_name: str
     quantity: int
     unit_price: Decimal
@@ -174,6 +184,19 @@ class SaleDetailItem(MoneyModel):
     net_profit: Decimal
     margin_pct: Decimal
     fifo_slices: list[FifoSliceItem]
+
+
+class ExpenseTransactionItem(MoneyModel):
+    """Одна строка финансовой книги расходов для drill-down карточки расходов."""
+
+    tx_id: int
+    occurred_at: date
+    marketplace: str
+    product_name: str | None
+    sale_id: int | None
+    category: str
+    category_label: str
+    amount: Decimal
 
 
 class ReceiptItem(MoneyModel):
@@ -210,6 +233,7 @@ class DashboardResponse(BaseModel):
     by_product: list[ProductPerformanceItem]
     by_marketplace: list[MarketplacePerformanceItem]
     expense_breakdown: list[ExpenseCategoryItem]
+    expense_transactions: list[ExpenseTransactionItem]
     inventory_lots: list[InventoryLotItem]
     sales_detail: list[SaleDetailItem]
     receipts: list[ReceiptItem]
@@ -226,6 +250,7 @@ class SqlReportRow(BaseModel):
     fifo_cogs_rub: str
     commission_rub: str
     logistics_rub: str
+    return_logistics_rub: str
     ads_rub: str
     total_expenses_rub: str
     net_profit_rub: str
@@ -247,6 +272,18 @@ class DemoSyncResponse(BaseModel):
     status: Literal["inserted", "skipped_duplicate"]
     external_event_id: str
     payload_hash: str
+    message: str
+
+
+class BackdatedUpdateResponse(MoneyModel):
+    """Результат демонстрационной корректировки расхода маркетплейса задним числом."""
+
+    status: Literal["updated_backdated", "skipped_duplicate"]
+    external_event_id: str
+    payload_hash: str
+    old_amount: Decimal
+    new_amount: Decimal
+    delta: Decimal
     message: str
 
 

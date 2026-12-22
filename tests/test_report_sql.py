@@ -6,7 +6,8 @@ import sqlite3
 from datetime import date
 from decimal import Decimal
 
-from expim_analytics.analytics import get_dashboard, run_sql_report
+from expim_analytics.analytics import add_sale, get_dashboard, run_sql_report
+from expim_analytics.models import SaleCreate
 
 
 def test_sql_report_matches_python_analytics_full_period(db_conn: sqlite3.Connection) -> None:
@@ -45,3 +46,40 @@ def test_sql_report_filtered_period_preserves_fifo(db_conn: sqlite3.Connection) 
     assert row_b.fifo_cogs_rub == "1200.00"
     assert row_b.net_profit_rub == "760.00"
     assert row_b.margin_pct == "31.67"
+
+
+def test_sql_report_matches_python_with_return(db_conn: sqlite3.Connection) -> None:
+    """SQL-отчёт и Python-аналитика полностью совпадают при наличии возврата и обр. логистики."""
+    add_sale(
+        db_conn,
+        SaleCreate(
+            sale_date=date(2026, 12, 8),
+            marketplace="WB",
+            operation_type="return",
+            return_restock=True,
+            product_name="Товар А",
+            quantity=1,
+            unit_price=Decimal("1500.00"),
+            return_logistics=Decimal("120.00"),
+        ),
+    )
+
+    report = run_sql_report(db_conn)
+    dashboard = get_dashboard(db_conn)
+
+    assert sum(r.units_sold for r in report.rows) == dashboard.kpi.units_sold
+    assert sum((Decimal(r.revenue_rub) for r in report.rows), Decimal("0.00")) == (
+        dashboard.kpi.revenue
+    )
+    assert sum((Decimal(r.fifo_cogs_rub) for r in report.rows), Decimal("0.00")) == (
+        dashboard.kpi.fifo_cogs
+    )
+    assert sum((Decimal(r.return_logistics_rub) for r in report.rows), Decimal("0.00")) == (
+        dashboard.kpi.return_logistics_total
+    )
+    assert sum((Decimal(r.total_expenses_rub) for r in report.rows), Decimal("0.00")) == (
+        dashboard.kpi.expenses_total
+    )
+    assert sum((Decimal(r.net_profit_rub) for r in report.rows), Decimal("0.00")) == (
+        dashboard.kpi.net_profit
+    )

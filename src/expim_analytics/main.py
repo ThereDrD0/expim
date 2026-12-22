@@ -17,9 +17,13 @@ from fastapi.staticfiles import StaticFiles
 from expim_analytics.analytics import add_receipt, add_sale, get_dashboard, run_sql_report
 from expim_analytics.config import Settings
 from expim_analytics.db import connect_db, init_db, reset_db
-from expim_analytics.fifo import InsufficientStockError
-from expim_analytics.marketplace_mock import run_idempotent_demo_sync
+from expim_analytics.fifo import InsufficientStockError, InvalidReturnError
+from expim_analytics.marketplace_mock import (
+    run_backdated_wb_correction,
+    run_idempotent_demo_sync,
+)
 from expim_analytics.models import (
+    BackdatedUpdateResponse,
     DashboardResponse,
     DemoSyncResponse,
     MutationResponse,
@@ -110,14 +114,16 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     def api_add_sale(payload: SaleCreate, conn: DbDep) -> MutationResponse:
         try:
             sale_id: int = add_sale(conn, payload)
-        except InsufficientStockError as exc:
+        except (InsufficientStockError, InvalidReturnError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        op_label: str = "Возврат" if payload.operation_type == "return" else "Продажа"
+        op_verb: str = "сохранён" if payload.operation_type == "return" else "сохранена"
         return MutationResponse(
             status="ok",
             entity_id=sale_id,
             message=(
-                f"Продажа {payload.marketplace} «{payload.product_name}» "
-                f"({payload.quantity} шт.) сохранена, FIFO пересчитан."
+                f"{op_label} {payload.marketplace} «{payload.product_name}» "
+                f"({payload.quantity} шт.) {op_verb}, FIFO пересчитан."
             ),
         )
 
@@ -125,8 +131,19 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
     def api_demo_sync(conn: DbDep) -> DemoSyncResponse:
         try:
             return run_idempotent_demo_sync(conn)
-        except InsufficientStockError as exc:
+        except (InsufficientStockError, InvalidReturnError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @application.post(
+        "/api/demo-backdated-update",
+        response_model=BackdatedUpdateResponse,
+        tags=["integrations"],
+    )
+    def api_demo_backdated_update(conn: DbDep) -> BackdatedUpdateResponse:
+        try:
+            return run_backdated_wb_correction(conn)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @application.post("/api/reset", response_model=MutationResponse, tags=["system"])
     def api_reset(conn: DbDep) -> MutationResponse:

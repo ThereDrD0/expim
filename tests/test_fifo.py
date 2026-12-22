@@ -9,7 +9,7 @@ from decimal import Decimal
 import pytest
 
 from expim_analytics.analytics import add_receipt, add_sale, get_dashboard
-from expim_analytics.fifo import InsufficientStockError
+from expim_analytics.fifo import InsufficientStockError, InvalidReturnError
 from expim_analytics.models import ReceiptCreate, SaleCreate
 
 
@@ -136,4 +136,85 @@ def test_oversell_raises_error_and_rolls_back(db_conn: sqlite3.Connection) -> No
     dash = get_dashboard(db_conn)
     assert len(dash.sales_detail) == 3
     assert dash.kpi.inventory_value == Decimal("2800.00")
+    assert dash.accounting_invariant.is_balanced is True
+
+
+def test_return_with_restock_restores_lot_and_keeps_invariant(db_conn: sqlite3.Connection) -> None:
+    """Возврат в сток (1 шт. Товара А) восстанавливает партию и сохраняет баланс."""
+    add_sale(
+        db_conn,
+        SaleCreate(
+            sale_date=date(2026, 12, 8),
+            marketplace="WB",
+            operation_type="return",
+            return_restock=True,
+            product_name="Товар А",
+            quantity=1,
+            unit_price=Decimal("1500.00"),
+            return_logistics=Decimal("120.00"),
+        ),
+    )
+
+    dash = get_dashboard(db_conn)
+    assert dash.kpi.units_sold == 4
+    assert dash.kpi.returns_units == 1
+    assert dash.kpi.revenue == Decimal("5400.00")
+    assert dash.kpi.fifo_cogs == Decimal("3000.00")
+    assert dash.kpi.return_logistics_total == Decimal("120.00")
+    assert dash.kpi.expenses_total == Decimal("1410.00")
+    assert dash.kpi.net_profit == Decimal("990.00")
+    assert dash.kpi.inventory_value == Decimal("3800.00")
+
+    product_a = next(p for p in dash.by_product if p.product_name == "Товар А")
+    assert product_a.stock_units == 2
+    assert product_a.stock_value == Decimal("2000.00")
+    assert dash.accounting_invariant.is_balanced is True
+    assert dash.accounting_invariant.total_purchased == Decimal("6800.00")
+
+
+def test_return_defective_keeps_cogs_and_invariant(db_conn: sqlite3.Connection) -> None:
+    """Возврат в брак уменьшает выручку, не возвращает товар в сток и сохраняет COGS."""
+    add_sale(
+        db_conn,
+        SaleCreate(
+            sale_date=date(2026, 12, 8),
+            marketplace="WB",
+            operation_type="return",
+            return_restock=False,
+            product_name="Товар А",
+            quantity=1,
+            unit_price=Decimal("1500.00"),
+            return_logistics=Decimal("100.00"),
+        ),
+    )
+
+    dash = get_dashboard(db_conn)
+    assert dash.kpi.revenue == Decimal("5400.00")
+    assert dash.kpi.fifo_cogs == Decimal("4000.00")
+    assert dash.kpi.inventory_value == Decimal("2800.00")
+    assert dash.kpi.expenses_total == Decimal("1390.00")
+    assert dash.kpi.net_profit == Decimal("10.00")
+    assert dash.accounting_invariant.is_balanced is True
+
+
+def test_invalid_over_return_rejected_and_rolled_back(db_conn: sqlite3.Connection) -> None:
+    """Попытка вернуть больше проданного отклоняется с откатом транзакции."""
+    with pytest.raises(InvalidReturnError) as exc_info:
+        add_sale(
+            db_conn,
+            SaleCreate(
+                sale_date=date(2026, 12, 8),
+                marketplace="Ozon",
+                operation_type="return",
+                return_restock=True,
+                product_name="Товар А",
+                quantity=10,
+                unit_price=Decimal("1500.00"),
+            ),
+        )
+
+    assert "продано (нетто) 3 шт." in str(exc_info.value)
+    dash = get_dashboard(db_conn)
+    assert len(dash.sales_detail) == 3
+    assert dash.kpi.revenue == Decimal("6900.00")
     assert dash.accounting_invariant.is_balanced is True
