@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EXPIM Analytics — Управленческая аналитика (FIFO)</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">EX</div>
+        <div>
+          <h1>EXPIM Analytics</h1>
+          <p class="subtitle">Утренний дашборд руководителя · Себестоимость FIFO · Ozon &amp; Wildberries</p>
+        </div>
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" id="btn-open-receipt" type="button">+ Поступление</button>
+        <button class="btn btn-primary" id="btn-open-sale" type="button">+ Продажа</button>
+        <button class="btn btn-secondary" id="btn-demo-sync" type="button" title="Имитация идемпотентной загрузки события из API Wildberries">Синк API (демо)</button>
+        <button class="btn btn-ghost" id="btn-reset" type="button">Сбросить</button>
+      </div>
+    </header>
+
+    <section class="filter-bar card" aria-label="Фильтр периода">
+      <div class="filter-group">
+        <label for="date-from">Период с</label>
+        <input type="date" id="date-from" />
+        <label for="date-to">по</label>
+        <input type="date" id="date-to" />
+        <button class="btn btn-secondary btn-sm" id="btn-apply-filter" type="button">Применить</button>
+      </div>
+
+      <div class="quick-filters">
+        <span class="muted">Быстрый выбор:</span>
+        <button class="chip" id="btn-range-all" type="button">Весь период</button>
+        <button class="chip" id="btn-range-fifo-check" type="button">06.12–07.12 (проверка FIFO)</button>
+      </div>
+    </section>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <section class="kpi-grid" aria-label="Ключевые показатели">
+      <article class="kpi-card">
+        <div class="kpi-label">Выручка за период</div>
+        <div class="kpi-value" id="kpi-revenue">—</div>
+        <div class="kpi-sub" id="kpi-units">—</div>
+      </article>
+
+      <article class="kpi-card kpi-highlight">
+        <div class="kpi-label">Чистая прибыль</div>
+        <div class="kpi-value" id="kpi-profit">—</div>
+        <div class="kpi-sub"><span id="kpi-margin" class="badge badge-green">маржа —</span></div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Себестоимость FIFO</div>
+        <div class="kpi-value" id="kpi-cogs">—</div>
+        <div class="kpi-sub">Рассчитана по всей хронологии</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Расходы маркетплейсов</div>
+        <div class="kpi-value" id="kpi-expenses">—</div>
+        <div class="kpi-sub" id="kpi-expenses-sub">—</div>
+      </article>
+
+      <article class="kpi-card">
+        <div class="kpi-label">Деньги в остатках</div>
+        <div class="kpi-value" id="kpi-inventory">—</div>
+        <div class="kpi-sub" id="kpi-inventory-sub">—</div>
+      </article>
+    </section>
+
+    <section class="invariant-bar" id="invariant-bar" aria-live="polite">
+      <span id="invariant-icon" class="status-dot"></span>
+      <span id="invariant-text">Проверка контрольного баланса…</span>
+      <span class="sync-meta" id="last-sync-meta"></span>
+    </section>
+
+    <section class="two-col">
+      <article class="card">
+        <div class="card-header">
+          <h2>Эффективность по товарам</h2>
+          <span class="muted">Прибыль, маржинальность и остатки на конец периода</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Товар</th>
+                <th class="num">Продано</th>
+                <th class="num">Выручка</th>
+                <th class="num">FIFO</th>
+                <th class="num">Расходы</th>
+                <th class="num">Прибыль</th>
+                <th class="num">Маржа</th>
+                <th class="num">Остаток</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-products"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-header">
+          <h2>Площадки и структура расходов</h2>
+          <span class="muted">Ozon vs Wildberries</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Площадка</th>
+                <th class="num">Шт.</th>
+                <th class="num">Выручка</th>
+                <th class="num">Расходы</th>
+                <th class="num">Прибыль</th>
+                <th class="num">Маржа</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-marketplaces"></tbody>
+          </table>
+        </div>
+
+        <div class="expense-section">
+          <h3>Где самые высокие расходы</h3>
+          <div class="stacked-bar" id="expense-stacked-bar"></div>
+          <ul class="expense-legend" id="expense-legend"></ul>
+        </div>
+      </article>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <h2>Товарные остатки и FIFO-партии</h2>
+        <span class="muted" id="lots-caption">Состояние партий на конец выбранного периода</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Партия</th>
+              <th>Дата</th>
+              <th>Товар</th>
+              <th>Внешние ID (МП)</th>
+              <th class="num">Закуплено</th>
+              <th class="num">Списано</th>
+              <th class="num">Осталось</th>
+              <th class="num">Цена / шт.</th>
+              <th class="num">В остатках, ₽</th>
+              <th>Расход партии</th>
+            </tr>
+          </thead>
+          <tbody id="tbody-lots"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="tabs-header">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="sales" role="tab" type="button">
+            Продажи и детализация FIFO
+          </button>
+          <button class="tab" data-tab="receipts" role="tab" type="button">
+            Журнал поступлений
+          </button>
+          <button class="tab" data-tab="sql" role="tab" type="button">
+            SQL-отчёт (sql/report.sql)
+          </button>
+        </div>
+        <span class="muted" id="tab-hint">Кликните по строке продажи, чтобы увидеть точный расчёт</span>
+      </div>
+
+      <div class="tab-panel" id="panel-sales">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Дата</th>
+                <th>Площадка</th>
+                <th>Товар</th>
+                <th class="num">Шт.</th>
+                <th class="num">Выручка</th>
+                <th class="num">FIFO</th>
+                <th class="num">Расходы</th>
+                <th class="num">Прибыль</th>
+                <th class="num">Маржа</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="tbody-sales"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="tab-panel hidden" id="panel-receipts">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID партии</th>
+                <th>Дата</th>
+                <th>Товар</th>
+                <th class="num">Количество</th>
+                <th class="num">Цена закупки</th>
+                <th class="num">Сумма партии</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-receipts"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="tab-panel hidden" id="panel-sql">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Товар</th>
+                <th>Площадка</th>
+                <th class="num">Шт.</th>
+                <th class="num">Выручка</th>
+                <th class="num">FIFO</th>
+                <th class="num">Комиссия</th>
+                <th class="num">Логистика</th>
+                <th class="num">Реклама</th>
+                <th class="num">Прибыль</th>
+                <th class="num">Маржа %</th>
+              </tr>
+            </thead>
+            <tbody id="tbody-sql"></tbody>
+          </table>
+        </div>
+        <details class="sql-details">
+          <summary>Показать исходный SQL-запрос (<code>sql/report.sql</code>)</summary>
+          <pre id="sql-source-code"></pre>
+        </details>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>EXPIM Analytics · Прототип управленческой отчётности (FastAPI + SQLite + Decimal FIFO)</span>
+      <a href="/docs" target="_blank" rel="noopener">Swagger API /docs</a>
+    </footer>
+  </div>
+
+  <!-- Модальное окно: Поступление -->
+  <div class="modal-backdrop hidden" id="modal-receipt" role="dialog" aria-modal="true" aria-labelledby="modal-receipt-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modal-receipt-title">Добавить поступление товара</h2>
+        <button class="modal-close" data-close-modal="modal-receipt" type="button" aria-label="Закрыть">&times;</button>
+      </div>
+      <form id="form-receipt">
+        <div class="form-grid">
+          <label>
+            Дата поступления
+            <input type="date" name="received_date" value="2026-12-02" required />
+          </label>
+          <label>
+            Товар
+            <input type="text" name="product_name" list="products-datalist" value="Товар А" required />
+          </label>
+          <label>
+            Количество, шт.
+            <input type="number" name="quantity" min="1" step="1" value="2" required />
+          </label>
+          <label>
+            Цена закупки за 1 шт., ₽
+            <input type="number" name="unit_cost" min="0.01" step="0.01" value="500" required />
+          </label>
+        </div>
+        <p class="form-hint">
+          Подсказка: попробуйте добавить «Товар А» датой <strong>02.12.2026</strong> (2 шт. по 500 ₽),
+          чтобы проверить автоматический хронологический пересчёт FIFO задним числом.
+        </p>
+        <div class="form-error hidden" id="receipt-error"></div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" data-close-modal="modal-receipt" type="button">Отмена</button>
+          <button class="btn btn-primary" type="submit">Сохранить и пересчитать FIFO</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Модальное окно: Продажа -->
+  <div class="modal-backdrop hidden" id="modal-sale" role="dialog" aria-modal="true" aria-labelledby="modal-sale-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="modal-sale-title">Добавить продажу</h2>
+        <button class="modal-close" data-close-modal="modal-sale" type="button" aria-label="Закрыть">&times;</button>
+      </div>
+      <form id="form-sale">
+        <div class="form-grid">
+          <label>
+            Дата продажи
+            <input type="date" name="sale_date" value="2026-12-08" required />
+          </label>
+          <label>
+            Площадка
+            <select name="marketplace" required>
+              <option value="Ozon">Ozon</option>
+              <option value="WB">WB</option>
+            </select>
+          </label>
+          <label>
+            Товар
+            <input type="text" name="product_name" list="products-datalist" value="Товар А" required />
+          </label>
+          <label>
+            Количество, шт.
+            <input type="number" name="quantity" min="1" step="1" value="1" required />
+          </label>
+          <label>
+            Цена продажи за 1 шт., ₽
+            <input type="number" name="unit_price" min="0" step="0.01" value="1600" required />
+          </label>
+          <label>
+            Комиссия МП, ₽
+            <input type="number" name="commission" min="0" step="0.01" value="160" />
+          </label>
+          <label>
+            Логистика, ₽
+            <input type="number" name="logistics" min="0" step="0.01" value="70" />
+          </label>
+          <label>
+            Реклама, ₽
+            <input type="number" name="ads" min="0" step="0.01" value="80" />
+          </label>
+        </div>
+        <div class="form-error hidden" id="sale-error"></div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" data-close-modal="modal-sale" type="button">Отмена</button>
+          <button class="btn btn-primary" type="submit">Сохранить и пересчитать FIFO</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <datalist id="products-datalist"></datalist>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
