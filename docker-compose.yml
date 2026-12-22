@@ -1,0 +1,21 @@
+services:
+  analytics:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: expim-analytics
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8000"
+      DATABASE_PATH: "/app/data/expim_analytics.db"
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    volumes:
+      - expim_data:/app/data
+
+volumes:
+  expim_data:
