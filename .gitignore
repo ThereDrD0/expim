@@ -1,0 +1,31 @@
+# Секреты и локальное окружение
+.env
+.env.local
+.env.*.local
+
+# Python и uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Кэши линтеров, тайпчекеров и тестов
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Локальные базы данных SQLite
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/*.db-journal
+
+# IDE и ОС
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
