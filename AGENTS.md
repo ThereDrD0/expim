@@ -6,13 +6,13 @@
 ## 1. Python и управление зависимостями (`!!`)
 - **Работать с Python строго через `uv`.**
 - Установка/обновление зависимостей: `uv sync`, `uv sync --dev`, `uv add`, `uv add --dev`.
-- Запуск приложения, линтеров, тайпчекера и тестов: только `uv run ...` (`uv run expim-analytics`, `uv run pytest`, `uv run ruff check .`, `uv run mypy src tests`).
+- Запуск приложения, линтеров, тайпчекера и тестов: только `uv run ...` (`uv run --no-dev expim-analytics`, `uv run pytest`, `uv run ruff check .`, `uv run mypy src tests`).
 - Не использовать глобальные `pip`, `python`, `python3`, `virtualenv`, `poetry` для управления окружением проекта.
 
 ## 2. Запуск через Docker (`!!`) и кроссплатформенный локальный запуск
 - **Поддерживать запуск через Docker** (`Dockerfile` + `docker-compose.yml` + `.dockerignore`).
-- При изменении зависимостей, точек входа, путей к файлам или переменных окружения обязательно обновлять `Dockerfile` и `docker-compose.yml`.
-- **Сохранять элементарный запуск без Docker** на Windows (PowerShell), Linux и macOS одной командой `uv run expim-analytics` (без обязательной установки Node.js/npm или системных СУБД).
+- При изменении зависимостей, точек входа, путей к файлам или переменных окружения обязательно обновлять `Dockerfile`, `docker-compose.yml`, `start.bat` и `start.sh` (включая список runtime-импортов в Tier 0).
+- **Сохранять элементарный запуск без Docker** на Windows (`start.bat`), Linux и macOS (`./start.sh`) или одной командой `uv run --no-dev expim-analytics` (без обязательной установки Node.js/npm или системных СУБД).
 
 ## 3. Секреты и конфигурация (`!!`)
 - **Все секреты, токены API и параметры окружения хранить только в `.env`.**

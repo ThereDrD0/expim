@@ -22,7 +22,7 @@ flowchart TB
         RAW["Сырой слой: raw_marketplace_events + sync_runs (JSONB, SHA-256)"]
         CORE["Учётное ядро: products, marketplace_listings, stock_lots, sales, financial_transactions, fifo_allocations"]
         MARTS["Витрины: daily_sku_metrics / Materialized Views"]
-        RULES["Версионируемые правила: exchange_rates, cost_rules (valid_from/valid_to)"]
+        RULES["Версионируемые правила и блокировки: exchange_rates, cost_rules, period_locks"]
     end
 
     subgraph Workers["Фоновые задачи"]
@@ -99,7 +99,7 @@ erDiagram
 
     MARKETPLACES {
         smallint id PK
-        text code UK "ozon, wb, yandex"
+        text code UK "ozon, wb, yandex, ... (открытый справочник)"
         text name
     }
 
@@ -110,6 +110,8 @@ erDiagram
         text external_product_id "nm_id / product_id"
         text external_offer_id "vendorCode / offer_id"
         text barcode
+        text title_from_mp
+        boolean is_mapped "generated"
     }
 
     STOCK_LOTS {
@@ -122,7 +124,9 @@ erDiagram
         numeric fx_rate "факт. курс партии"
         numeric extra_costs_rub "landed cost на партию"
         numeric unit_cost_rub "итоговая цена 1 шт"
-        text status "estimated / final"
+        text cost_status "estimated / final"
+        text warehouse_cluster "опц. кластер склада"
+        text supplier_ref
     }
 
     SALES {
@@ -131,11 +135,14 @@ erDiagram
         bigint product_id FK "nullable при unmapped"
         bigint listing_id FK "nullable"
         text external_order_id
+        text external_line_id "позиция заказа (rrd_id / sku)"
         date sale_date
         text operation_type "sale / return"
+        boolean return_restock "сток (true) / брак (false)"
         int quantity
         numeric unit_price_rub
-        numeric revenue_rub
+        numeric revenue_rub "> 0 продажа, < 0 возврат"
+        text warehouse_cluster "опц. кластер отгрузки"
         timestamptz updated_from_mp_at
     }
 
@@ -143,8 +150,9 @@ erDiagram
         bigint id PK
         bigint sale_id FK
         bigint lot_id FK
-        int quantity
+        int quantity "> 0 продажа, < 0 возврат"
         numeric unit_cost_rub
+        numeric total_cost_rub "generated"
     }
 
     FINANCIAL_TRANSACTIONS {
@@ -154,8 +162,10 @@ erDiagram
         date occurred_at
         bigint product_id FK "nullable"
         bigint sale_id FK "nullable"
-        text category "commission/logistics/ads/storage/penalty"
+        text category "commission/logistics/return_logistics/ads/storage/penalty/adjustment"
+        text warehouse_cluster "опц. кластер склада"
         numeric amount_rub
+        boolean is_period_locked
         jsonb raw_payload
     }
 
@@ -167,22 +177,71 @@ erDiagram
         char payload_hash "SHA-256"
         jsonb payload
         timestamptz fetched_at
+        timestamptz processed_at
     }
 
     SYNC_RUNS {
         bigint id PK
         smallint marketplace_id FK
         text stream "orders/finance/ads/stocks"
-        text status "running/success/failed"
+        date date_from
+        date date_to
+        text status "running/success/partial/failed"
         text cursor_state
         int records_fetched
         int records_upserted
+        int records_skipped_duplicate
         text error_message
+    }
+
+    DAILY_SKU_METRICS {
+        date metric_date PK
+        smallint marketplace_id PK
+        bigint product_id PK
+        int units_sold
+        numeric revenue_rub
+        numeric fifo_cogs_rub
+        numeric commission_rub
+        numeric logistics_rub
+        numeric return_logistics_rub
+        numeric ads_rub
+        numeric other_expenses_rub
+        numeric net_profit_rub
+        timestamptz refreshed_at
+    }
+
+    EXCHANGE_RATES {
+        date rate_date PK
+        char currency PK
+        numeric rate_to_rub
+        text source
+    }
+
+    COST_RULES {
+        bigint id PK
+        text rule_code
+        date valid_from
+        date valid_to
+        jsonb rule_params
+    }
+
+    PERIOD_LOCKS {
+        date period_month PK
+        timestamptz locked_at
+        text locked_by
+    }
+
+    OUTBOX_EVENTS {
+        bigint id PK
+        text topic
+        jsonb payload
+        timestamptz created_at
+        timestamptz published_at
     }
 ```
 
 Полный исполняемый DDL для продакшена находится в [`sql/schema_postgres.sql`](../sql/schema_postgres.sql).
-Параметризованный SQL-запрос отчётности, используемый прототипом — в [`sql/report.sql`](../sql/report.sql).
+Параметризованный SQL-запрос отчётности, используемый прототипом — в [`sql/report.sql`](../sql/report.sql) (написан под поля SQLite-прототипа `*_kopeks` и `s.marketplace`; для схемы PostgreSQL меняются имена сумм на `*_rub` без деления на `100.0` и добавляется `JOIN marketplaces`).
 
 ---
 
@@ -204,7 +263,7 @@ erDiagram
 
 ## 4. Интеграция с API Ozon и Wildberries
 
-1. **Единый контракт адаптера (`MarketplaceAdapter`):** `fetch_sales`, `fetch_expenses`, `fetch_stocks`. Вся специфика пагинации (`rrdid`-курсор у WB, постраничный сдвиг и лимит окна у Ozon), заголовков авторизации и лимитов (`rate limiter` + `exponential backoff` с jitter на `429`/`5xx`) спрятана внутри адаптера.
+1. **Единый контракт адаптера (`MarketplaceAdapter`):** целевой контракт продакшена включает `fetch_sales`, `fetch_expenses`, `fetch_stocks` (в локальном прототипе [`marketplace_mock.py`](../src/expim_analytics/marketplace_mock.py) реализован упрощённый демо-метод `fetch_pending_sale_event()`). Вся специфика пагинации (`rrdid`-курсор у WB, постраничный сдвиг и лимит окна у Ozon), заголовков авторизации и лимитов (`rate limiter` + `exponential backoff` с jitter на `429`/`5xx`) спрятана внутри адаптера.
 2. **Два контура расписания:**
    - *Оперативный* (каждые 15–60 мин): заказы, остатки, цены — для алертов Out-of-Stock и РНП.
    - *Финансовый* (1–2 раза в сутки, ночью): детальные финансовые отчёты и реклама.
@@ -219,7 +278,7 @@ erDiagram
 
 - **Новый маркетплейс (Яндекс Маркет, Мегамаркет):** добавить строку в `marketplaces` и новый класс, реализующий `MarketplaceAdapter`. Учётное ядро, FIFO, витрины и UI не меняются.
 - **Складской учёт / ФФ / закупки из Китая:** расширить `stock_lots` дополнительными статусами пути (`in_production → in_transit → warehouse_cn → customs → warehouse_rf`), таблицей `lot_cost_adjustments` (допрасходы доставки/таможни/сертификации) и разрезом `warehouse_cluster` для контроля остатков, индекса локализации и региональных тарифов хранения WB/Ozon без переработки ядра.
-- **Налоги и полный P&L:** добавить таблицу версионируемых правил `tax_rules (valid_from, valid_to, regime, rate)` и слой итоговых представлений поверх `daily_sku_metrics` и `financial_transactions` (включая строки с `sale_id IS NULL`).
+- **Налоги и полный P&L:** использовать таблицу версионируемых правил `cost_rules (rule_code, valid_from, valid_to, rule_params)` и слой итоговых представлений поверх `daily_sku_metrics` и `financial_transactions` (включая строки с `sale_id IS NULL`).
 - **ИИ-ассистент для руководителя:** подключать **только как read-only потребителя проверенных SQL-витрин** через ограниченный набор функций (`tool calling`: «топ-5 SKU по прибыли за период», «товары с риском Out-of-Stock»). **Арифметику, маржу и FIFO всегда считает детерминированный код и SQL — никогда не LLM.**
 - **Telegram-алерты и автоматизации:** читать события из таблицы `outbox_events` (транзакционный outbox) — гарантируется, что уведомление уйдёт только после фиксации транзакции в БД.
 
@@ -234,7 +293,7 @@ erDiagram
 | **Фиксация курса и цены партии в `stock_lots`** | Неизменяемость себестоимости исторических закупок при изменении текущего курса юаня. | **Пересчёт прошлых партий по сегодняшнему курсу** — искажает реальную историческую прибыль. |
 | **Материализованные связи `fifo_allocations`** | Быстрое чтение отчётов и 100% прозрачный drill-down до конкретной партии; защита от поломки FIFO фильтром по дате. | **Пересчёт FIFO «на лету» внутри SELECT** — тормоза на больших объёмах и высокий риск ошибок на границе периода. |
 | **`INTEGER` (копейки) в SQLite / `NUMERIC` в PG / `Decimal` в Python** | Полное отсутствие ошибок округления IEEE-754 (`0.1 + 0.2 != 0.3`). | **`float` / `REAL`** — недопустим для финансовых и бухгалтерских расчётов. |
-| **Self-contained Web UI в прототипе** | Мгновенный запуск одной командой на Windows/Linux/macOS без Node.js/CDN, полноценные формы ввода и drill-down. | **Grafana для Задания №2** — хороша для техметрик, но плоха для форм ввода, транзакционного drill-down и бизнес-UX. |
+| **Self-contained Web UI в прототипе** | Запуск в 1 клик (`start.bat` / `./start.sh`) или одной командой (`uv run --no-dev expim-analytics`) на Windows/Linux/macOS без Node.js/CDN, полноценные формы ввода и drill-down. | **Grafana для Задания №2** — хороша для техметрик, но плоха для форм ввода, транзакционного drill-down и бизнес-UX. |
 
 ### Компромисс прототипа → продакшен
 В локальном прототипе используется **SQLite**, а при добавлении новой операции FIFO-аллокации пересчитываются целиком по таблице (на десятках и тысячах строк это `< 1 мс` и гарантирует отсутствие рассинхрона). В продакшене на PostgreSQL используется **точечный инкрементальный пересчёт только по изменённому `product_id` от даты затронутой операции** (от последнего закрытого периода / снимка остатков) в фоновом воркере.
