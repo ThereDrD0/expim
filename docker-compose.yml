@@ -11,6 +11,7 @@ services:
     environment:
       APP_HOST: "0.0.0.0"
       APP_PORT: "8000"
+      APP_OPEN_BROWSER: "false"
       DATABASE_PATH: "/app/data/expim_analytics.db"
     ports:
       - "${APP_PORT:-8000}:8000"

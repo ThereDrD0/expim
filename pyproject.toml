@@ -30,6 +30,9 @@ expim-analytics = "expim_analytics.main:run"
 [tool.hatch.build.targets.wheel]
 packages = ["src/expim_analytics"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"sql/report.sql" = "expim_analytics/sql/report.sql"
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"
@@ -68,6 +71,9 @@ mypy_path = "src"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+filterwarnings = [
+    "ignore:Using `httpx` with `starlette\\.testclient`:",
+]
 markers = [
     "e2e: сквозные браузерные тесты через Playwright",
 ]

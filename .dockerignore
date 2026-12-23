@@ -11,3 +11,6 @@ data/*.db-*
 docs
 tests
 AGENTS.md
+start.bat
+start.sh
+.gitattributes

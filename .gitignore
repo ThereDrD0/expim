@@ -27,5 +27,6 @@ data/*.db-journal
 # IDE и ОС
 .vscode/
 .idea/
+.obsidian/
 .DS_Store
 Thumbs.db

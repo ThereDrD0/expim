@@ -4,6 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     APP_HOST=0.0.0.0 \
     APP_PORT=8000 \
+    APP_OPEN_BROWSER=false \
     DATABASE_PATH=/app/data/expim_analytics.db
 
 WORKDIR /app
