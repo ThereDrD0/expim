@@ -9,8 +9,13 @@ from datetime import date
 from decimal import Decimal
 from typing import Protocol
 
-from expim_analytics.analytics import add_sale
-from expim_analytics.models import BackdatedUpdateResponse, DemoSyncResponse, SaleCreate
+from expim_analytics.analytics import add_sale, update_sale
+from expim_analytics.models import (
+    BackdatedUpdateResponse,
+    DemoSyncResponse,
+    MarketplaceCode,
+    SaleCreate,
+)
 from expim_analytics.money import kopeks_to_rub
 
 
@@ -61,7 +66,7 @@ def run_idempotent_demo_sync(
     external_id: str = str(payload["rrd_id"])
     marketplace: str = active_adapter.marketplace_name
 
-    existing: sqlite3.Row | None = conn.execute(
+    existing_raw: sqlite3.Row | None = conn.execute(
         """
         SELECT payload_hash
         FROM raw_marketplace_events
@@ -69,8 +74,16 @@ def run_idempotent_demo_sync(
         """,
         (marketplace, external_id),
     ).fetchone()
+    existing_sale: sqlite3.Row | None = conn.execute(
+        "SELECT id FROM sales WHERE external_order_id = ?",
+        (external_id,),
+    ).fetchone()
 
-    if existing is not None and str(existing["payload_hash"]) == payload_hash:
+    if (
+        existing_sale is not None
+        and existing_raw is not None
+        and str(existing_raw["payload_hash"]) == payload_hash
+    ):
         message: str = "Повторная загрузка пропущена: эта продажа Wildberries уже учтена ранее."
         conn.execute(
             """
@@ -89,9 +102,10 @@ def run_idempotent_demo_sync(
             message=message,
         )
 
+    mp_code: MarketplaceCode = "Ozon" if marketplace == "Ozon" else "WB"
     sale_payload: SaleCreate = SaleCreate(
         sale_date=date.fromisoformat(str(payload["sale_date"])),
-        marketplace="WB",
+        marketplace=mp_code,
         product_name=str(payload["product_name"]),
         quantity=int(str(payload["quantity"])),
         unit_price=Decimal(str(payload["unit_price"])),
@@ -112,6 +126,29 @@ def run_idempotent_demo_sync(
         """,
         (marketplace, external_id, payload_hash, canonical_json),
     )
+
+    if existing_sale is not None:
+        update_sale(conn, int(existing_sale["id"]), sale_payload)
+        updated_message: str = (
+            f"Обновлена продажа из Wildberries ({sale_payload.product_name}, "
+            f"{sale_payload.quantity} шт.) — показатели и себестоимость FIFO пересчитаны."
+        )
+        conn.execute(
+            """
+            INSERT INTO sync_runs (
+                marketplace, stream, status,
+                records_fetched, records_upserted, records_skipped_duplicate, message
+            ) VALUES (?, 'finance_demo', 'success', 1, 1, 0, ?)
+            """,
+            (marketplace, updated_message),
+        )
+        conn.commit()
+        return DemoSyncResponse(
+            status="updated",
+            external_event_id=external_id,
+            payload_hash=payload_hash,
+            message=updated_message,
+        )
 
     add_sale(conn, sale_payload, external_order_id=external_id)
 
@@ -157,6 +194,18 @@ def run_backdated_wb_correction(conn: sqlite3.Connection) -> BackdatedUpdateResp
     canonical_json: str = json.dumps(correction_payload, sort_keys=True, ensure_ascii=False)
     payload_hash: str = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
+    sale_row: sqlite3.Row | None = conn.execute(
+        """
+        SELECT id, product_id, sale_date
+        FROM sales
+        WHERE external_order_id = 'seed-wb-0612-a' AND marketplace = 'WB'
+        """
+    ).fetchone()
+    if sale_row is None:
+        raise ValueError(
+            "Исходная продажа WB от 06.12 (seed-wb-0612-a) не найдена. Сбросьте базу к эталону."
+        )
+
     existing_tx: sqlite3.Row | None = conn.execute(
         """
         SELECT id, amount_kopeks
@@ -165,12 +214,8 @@ def run_backdated_wb_correction(conn: sqlite3.Connection) -> BackdatedUpdateResp
         """,
         (external_event_id,),
     ).fetchone()
-    if existing_tx is None:
-        raise ValueError(
-            "Исходная строка логистики WB (seed-wb-0612-a) не найдена. Сбросьте базу к эталону."
-        )
 
-    old_amount_kopeks: int = int(existing_tx["amount_kopeks"])
+    old_amount_kopeks: int = int(existing_tx["amount_kopeks"]) if existing_tx is not None else 0
     existing_raw: sqlite3.Row | None = conn.execute(
         """
         SELECT payload_hash
@@ -180,7 +225,12 @@ def run_backdated_wb_correction(conn: sqlite3.Connection) -> BackdatedUpdateResp
         (external_event_id,),
     ).fetchone()
 
-    if existing_raw is not None and str(existing_raw["payload_hash"]) == payload_hash:
+    if (
+        existing_raw is not None
+        and str(existing_raw["payload_hash"]) == payload_hash
+        and existing_tx is not None
+        and old_amount_kopeks == new_amount_kopeks
+    ):
         dup_msg: str = (
             "Этот перерасчёт логистики Wildberries уже учтён ранее — повторного списания нет."
         )
@@ -216,20 +266,39 @@ def run_backdated_wb_correction(conn: sqlite3.Connection) -> BackdatedUpdateResp
         """,
         (external_event_id, payload_hash, canonical_json),
     )
-    conn.execute(
-        """
-        UPDATE financial_transactions
-        SET amount_kopeks = ?
-        WHERE id = ?
-        """,
-        (new_amount_kopeks, int(existing_tx["id"])),
-    )
+    if existing_tx is None:
+        conn.execute(
+            """
+            INSERT INTO financial_transactions (
+                marketplace, external_event_id, occurred_at,
+                product_id, sale_id, category, amount_kopeks
+            ) VALUES ('WB', ?, ?, ?, ?, 'logistics', ?)
+            """,
+            (
+                external_event_id,
+                str(sale_row["sale_date"]),
+                int(sale_row["product_id"]),
+                int(sale_row["id"]),
+                new_amount_kopeks,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            UPDATE financial_transactions
+            SET amount_kopeks = ?
+            WHERE id = ?
+            """,
+            (new_amount_kopeks, int(existing_tx["id"])),
+        )
 
     delta_kopeks: int = new_amount_kopeks - old_amount_kopeks
+    delta_rub: Decimal = kopeks_to_rub(delta_kopeks)
+    delta_str: str = f"+{delta_rub}" if delta_kopeks > 0 else f"{delta_rub}"
     msg: str = (
         f"Wildberries пересчитал логистику продажи от 06.12 задним числом: "
         f"{kopeks_to_rub(old_amount_kopeks)} ₽ → {kopeks_to_rub(new_amount_kopeks)} ₽ "
-        f"(+{kopeks_to_rub(delta_kopeks)} ₽). Прибыль обновлена."
+        f"({delta_str} ₽). Прибыль обновлена."
     )
     conn.execute(
         """

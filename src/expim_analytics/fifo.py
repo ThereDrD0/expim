@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 
@@ -39,15 +40,18 @@ class InvalidReturnError(ValueError):
         return_date: str,
         sold_net: int,
         requested: int,
+        marketplace: str | None = None,
     ) -> None:
         self.product_name: str = product_name
         self.return_date: str = return_date
         self.sold_net: int = sold_net
         self.requested: int = requested
+        self.marketplace: str | None = marketplace
         formatted_date: str = _format_ru_date(return_date)
+        mp_part: str = f" на площадке {marketplace}" if marketplace else ""
         super().__init__(
-            f"На {formatted_date} по товару «{product_name}» нет достаточного объёма продаж "
-            f"для возврата: продано с учётом возвратов: {sold_net} шт., "
+            f"На {formatted_date} по товару «{product_name}»{mp_part} нет достаточного объёма "
+            f"продаж для возврата: продано с учётом возвратов: {sold_net} шт., "
             f"запрошен возврат {requested} шт."
         )
 
@@ -129,7 +133,7 @@ def recalculate_fifo(conn: sqlite3.Connection) -> None:
 
         sale_rows: list[sqlite3.Row] = conn.execute(
             """
-            SELECT id, sale_date, quantity, operation_type, return_restock
+            SELECT id, marketplace, sale_date, quantity, operation_type, return_restock
             FROM sales
             WHERE product_id = ?
             ORDER BY sale_date ASC, id ASC
@@ -137,15 +141,17 @@ def recalculate_fifo(conn: sqlite3.Connection) -> None:
             (product_id,),
         ).fetchall()
 
-        consumed_stack: list[_ConsumedSlice] = []
-        net_sold_qty: int = 0
+        consumed_stack_by_mp: dict[str, list[_ConsumedSlice]] = defaultdict(list)
+        net_sold_by_mp: dict[str, int] = defaultdict(int)
 
         for sale in sale_rows:
             sale_id: int = int(sale["id"])
+            marketplace: str = str(sale["marketplace"])
             sale_date: str = str(sale["sale_date"])
             op_qty: int = int(sale["quantity"])
             operation_type: str = str(sale["operation_type"])
             return_restock: bool = bool(int(sale["return_restock"]))
+            mp_stack: list[_ConsumedSlice] = consumed_stack_by_mp[marketplace]
 
             if operation_type == "sale":
                 available_qty: int = sum(
@@ -168,7 +174,7 @@ def recalculate_fifo(conn: sqlite3.Connection) -> None:
                     take_qty: int = min(lot.remaining_qty, remaining_to_allocate)
                     lot.remaining_qty -= take_qty
                     remaining_to_allocate -= take_qty
-                    consumed_stack.append(
+                    mp_stack.append(
                         _ConsumedSlice(
                             lot_index=lot_idx,
                             qty=take_qty,
@@ -178,43 +184,47 @@ def recalculate_fifo(conn: sqlite3.Connection) -> None:
                     allocations_to_insert.append(
                         (sale_id, lot.lot_id, take_qty, lot.unit_cost_kopeks)
                     )
-                net_sold_qty += op_qty
+                net_sold_by_mp[marketplace] += op_qty
                 continue
 
-            if net_sold_qty < op_qty:
+            sold_mp: int = net_sold_by_mp[marketplace]
+            if sold_mp < op_qty:
                 raise InvalidReturnError(
                     product_name=product_name,
+                    marketplace=marketplace,
                     return_date=sale_date,
-                    sold_net=net_sold_qty,
+                    sold_net=sold_mp,
                     requested=op_qty,
                 )
 
-            net_sold_qty -= op_qty
-            if not return_restock:
-                continue
+            net_sold_by_mp[marketplace] -= op_qty
 
-            remaining_to_restore: int = op_qty
+            # Снимаем op_qty со стека площадки в любом случае (и для возврата в сток,
+            # и для списания в брак), чтобы последующий возврат не откатил бракованную единицу.
+            remaining_to_pop: int = op_qty
             restored_by_lot: dict[int, tuple[int, int]] = {}
-            while remaining_to_restore > 0 and consumed_stack:
-                top: _ConsumedSlice = consumed_stack[-1]
-                restore_qty: int = min(top.qty, remaining_to_restore)
-                top.qty -= restore_qty
-                remaining_to_restore -= restore_qty
+            while remaining_to_pop > 0 and mp_stack:
+                top: _ConsumedSlice = mp_stack[-1]
+                pop_qty: int = min(top.qty, remaining_to_pop)
+                top.qty -= pop_qty
+                remaining_to_pop -= pop_qty
                 if top.qty == 0:
-                    consumed_stack.pop()
+                    mp_stack.pop()
 
-                target_lot: _LotState = lots[top.lot_index]
-                target_lot.remaining_qty += restore_qty
-                prev_qty, _prev_cost = restored_by_lot.get(
-                    target_lot.lot_id, (0, top.unit_cost_kopeks)
-                )
-                restored_by_lot[target_lot.lot_id] = (
-                    prev_qty + restore_qty,
-                    top.unit_cost_kopeks,
-                )
+                if return_restock:
+                    target_lot: _LotState = lots[top.lot_index]
+                    target_lot.remaining_qty += pop_qty
+                    prev_qty, _prev_cost = restored_by_lot.get(
+                        target_lot.lot_id, (0, top.unit_cost_kopeks)
+                    )
+                    restored_by_lot[target_lot.lot_id] = (
+                        prev_qty + pop_qty,
+                        top.unit_cost_kopeks,
+                    )
 
-            for lot_id, (restored_qty, unit_cost_k) in restored_by_lot.items():
-                allocations_to_insert.append((sale_id, lot_id, -restored_qty, unit_cost_k))
+            if return_restock:
+                for lot_id, (restored_qty, unit_cost_k) in restored_by_lot.items():
+                    allocations_to_insert.append((sale_id, lot_id, -restored_qty, unit_cost_k))
 
     if allocations_to_insert:
         conn.executemany(

@@ -42,7 +42,7 @@ SELECT
         2
     ) AS net_profit_rub,
     CASE
-        WHEN SUM(s.revenue_kopeks) = 0 THEN 0.0
+        WHEN SUM(s.revenue_kopeks) <= 0 THEN NULL
         ELSE ROUND(
             (
                 SUM(s.revenue_kopeks)

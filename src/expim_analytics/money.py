@@ -19,17 +19,21 @@ def kopeks_to_rub(kopeks: int) -> Decimal:
     return (Decimal(kopeks) / HUNDRED).quantize(QUANT_MONEY, rounding=ROUND_HALF_UP)
 
 
-def calc_margin_pct(profit_kopeks: int, revenue_kopeks: int) -> Decimal:
-    """Вычисляет маржинальность в процентах с округлением до 2 знаков."""
-    if revenue_kopeks == 0:
-        return Decimal("0.00")
+def calc_margin_pct(profit_kopeks: int, revenue_kopeks: int) -> Decimal | None:
+    """Вычисляет маржинальность в процентах с округлением до 2 знаков.
+
+    При нулевой или отрицательной выручке (например, на отдельных возвратах)
+    маржа экономически не определена, поэтому возвращается None.
+    """
+    if revenue_kopeks <= 0:
+        return None
     raw_pct: Decimal = (Decimal(profit_kopeks) * HUNDRED) / Decimal(revenue_kopeks)
     return raw_pct.quantize(QUANT_MONEY, rounding=ROUND_HALF_UP)
 
 
 def calc_share_pct(part_kopeks: int, total_kopeks: int) -> Decimal:
     """Вычисляет долю части от целого в процентах с округлением до 2 знаков."""
-    if total_kopeks == 0:
+    if total_kopeks <= 0:
         return Decimal("0.00")
     raw_pct: Decimal = (Decimal(part_kopeks) * HUNDRED) / Decimal(total_kopeks)
     return raw_pct.quantize(QUANT_MONEY, rounding=ROUND_HALF_UP)

@@ -76,7 +76,7 @@ class KpiSummary(MoneyModel):
     return_logistics_total: Decimal
     ads_total: Decimal
     net_profit: Decimal
-    margin_pct: Decimal
+    margin_pct: Decimal | None
     inventory_units: int
     inventory_value: Decimal
 
@@ -102,7 +102,7 @@ class ProductPerformanceItem(MoneyModel):
     fifo_cogs: Decimal
     expenses_total: Decimal
     net_profit: Decimal
-    margin_pct: Decimal
+    margin_pct: Decimal | None
     stock_units: int
     stock_value: Decimal
 
@@ -119,7 +119,7 @@ class MarketplacePerformanceItem(MoneyModel):
     ads: Decimal
     expenses_total: Decimal
     net_profit: Decimal
-    margin_pct: Decimal
+    margin_pct: Decimal | None
 
 
 class ExpenseCategoryItem(MoneyModel):
@@ -182,7 +182,7 @@ class SaleDetailItem(MoneyModel):
     fifo_cogs: Decimal
     expenses: SaleExpenseBreakdown
     net_profit: Decimal
-    margin_pct: Decimal
+    margin_pct: Decimal | None
     fifo_slices: list[FifoSliceItem]
 
 
@@ -254,7 +254,7 @@ class SqlReportRow(BaseModel):
     ads_rub: str
     total_expenses_rub: str
     net_profit_rub: str
-    margin_pct: str
+    margin_pct: str | None
 
 
 class SqlReportResponse(BaseModel):
@@ -269,7 +269,7 @@ class SqlReportResponse(BaseModel):
 class DemoSyncResponse(BaseModel):
     """Результат демонстрационной идемпотентной синхронизации с mock API маркетплейса."""
 
-    status: Literal["inserted", "skipped_duplicate"]
+    status: Literal["inserted", "updated", "skipped_duplicate"]
     external_event_id: str
     payload_hash: str
     message: str

@@ -6,7 +6,7 @@
 
 CREATE TABLE marketplaces (
     id              SMALLSERIAL PRIMARY KEY,
-    code            TEXT NOT NULL UNIQUE CHECK (code IN ('ozon', 'wb', 'yandex')),
+    code            TEXT NOT NULL UNIQUE CHECK (code ~ '^[a-z][a-z0-9_]{1,31}$'),
     name            TEXT NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -73,15 +73,21 @@ CREATE TABLE sales (
     product_id          BIGINT REFERENCES products (id),
     listing_id          BIGINT REFERENCES marketplace_listings (id),
     external_order_id   TEXT NOT NULL,
+    external_line_id    TEXT NOT NULL DEFAULT '',    -- позиция заказа: WB rrd_id/srid, Ozon posting_number:sku
     operation_type      TEXT NOT NULL DEFAULT 'sale' CHECK (operation_type IN ('sale', 'return')),
+    return_restock      BOOLEAN NOT NULL DEFAULT TRUE,
     sale_date           DATE NOT NULL,
     quantity            INTEGER NOT NULL CHECK (quantity > 0),
     unit_price_rub      NUMERIC(14, 2) NOT NULL CHECK (unit_price_rub >= 0),
-    revenue_rub         NUMERIC(14, 2) NOT NULL CHECK (revenue_rub >= 0),
+    revenue_rub         NUMERIC(14, 2) NOT NULL,     -- > 0 продажа, < 0 возврат
     warehouse_cluster   TEXT,                        -- склад/кластер отгрузки для расчёта индекса локализации
     updated_from_mp_at  TIMESTAMPTZ,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (marketplace_id, operation_type, external_order_id)
+    CHECK (
+        (operation_type = 'sale' AND revenue_rub >= 0)
+        OR (operation_type = 'return' AND revenue_rub <= 0)
+    ),
+    UNIQUE (marketplace_id, operation_type, external_order_id, external_line_id)
 );
 
 CREATE INDEX idx_sales_period ON sales (sale_date, marketplace_id, product_id);
@@ -92,7 +98,7 @@ CREATE TABLE fifo_allocations (
     id              BIGSERIAL PRIMARY KEY,
     sale_id         BIGINT NOT NULL REFERENCES sales (id) ON DELETE CASCADE,
     lot_id          BIGINT NOT NULL REFERENCES stock_lots (id),
-    quantity        INTEGER NOT NULL CHECK (quantity > 0),
+    quantity        INTEGER NOT NULL CHECK (quantity <> 0), -- > 0 списание при продаже, < 0 возврат в партию
     unit_cost_rub   NUMERIC(14, 4) NOT NULL CHECK (unit_cost_rub >= 0),
     total_cost_rub  NUMERIC(14, 2) GENERATED ALWAYS AS (ROUND(quantity * unit_cost_rub, 2)) STORED,
     UNIQUE (sale_id, lot_id)
@@ -111,7 +117,7 @@ CREATE TABLE financial_transactions (
     occurred_at         DATE NOT NULL,
     product_id          BIGINT REFERENCES products (id),
     sale_id             BIGINT REFERENCES sales (id) ON DELETE SET NULL,
-    category            TEXT NOT NULL,               -- commission, logistics, ads, storage, penalty, adjustment
+    category            TEXT NOT NULL,               -- commission, logistics, return_logistics, ads, storage, penalty, adjustment
     warehouse_cluster   TEXT,                        -- опционально: склад/кластер (разные тарифы хранения и приёмки)
     amount_rub          NUMERIC(14, 2) NOT NULL,     -- расход > 0, компенсация/корректировка < 0
     is_period_locked    BOOLEAN NOT NULL DEFAULT FALSE,
@@ -146,9 +152,10 @@ CREATE TABLE sync_runs (
     date_to           DATE NOT NULL,
     cursor_state      TEXT,
     status            TEXT NOT NULL CHECK (status IN ('running', 'success', 'partial', 'failed')),
-    records_fetched   INTEGER NOT NULL DEFAULT 0,
-    records_upserted  INTEGER NOT NULL DEFAULT 0,
-    error_message     TEXT,
+    records_fetched           INTEGER NOT NULL DEFAULT 0,
+    records_upserted          INTEGER NOT NULL DEFAULT 0,
+    records_skipped_duplicate INTEGER NOT NULL DEFAULT 0,
+    error_message             TEXT,
     started_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     finished_at       TIMESTAMPTZ
 );
@@ -180,9 +187,10 @@ CREATE TABLE daily_sku_metrics (
     units_sold          INTEGER NOT NULL DEFAULT 0,
     revenue_rub         NUMERIC(14, 2) NOT NULL DEFAULT 0,
     fifo_cogs_rub       NUMERIC(14, 2) NOT NULL DEFAULT 0,
-    commission_rub      NUMERIC(14, 2) NOT NULL DEFAULT 0,
-    logistics_rub       NUMERIC(14, 2) NOT NULL DEFAULT 0,
-    ads_rub             NUMERIC(14, 2) NOT NULL DEFAULT 0,
+    commission_rub       NUMERIC(14, 2) NOT NULL DEFAULT 0,
+    logistics_rub        NUMERIC(14, 2) NOT NULL DEFAULT 0,
+    return_logistics_rub NUMERIC(14, 2) NOT NULL DEFAULT 0,
+    ads_rub              NUMERIC(14, 2) NOT NULL DEFAULT 0,
     other_expenses_rub  NUMERIC(14, 2) NOT NULL DEFAULT 0,
     net_profit_rub      NUMERIC(14, 2) NOT NULL DEFAULT 0,
     refreshed_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),

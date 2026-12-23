@@ -9,7 +9,7 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
-from expim_analytics.config import get_project_root
+from expim_analytics.config import get_sql_report_path
 from expim_analytics.fifo import LotInventorySnapshot, compute_inventory_as_of, recalculate_fifo
 from expim_analytics.models import (
     AccountingInvariant,
@@ -691,36 +691,41 @@ def get_dashboard(
             )
         )
 
-    tx_rows: list[sqlite3.Row] = conn.execute(
-        """
-        SELECT
-            ft.id AS tx_id,
-            ft.occurred_at AS occurred_at,
-            ft.marketplace AS marketplace,
-            p.name AS product_name,
-            ft.sale_id AS sale_id,
-            ft.category AS category,
-            ft.amount_kopeks AS amount_kopeks
-        FROM financial_transactions AS ft
-        LEFT JOIN products AS p ON p.id = ft.product_id
-        WHERE ft.occurred_at >= ? AND ft.occurred_at <= ?
-        ORDER BY ft.occurred_at ASC, ft.id ASC
-        """,
-        (start_iso, end_iso),
-    ).fetchall()
-    expense_transactions: list[ExpenseTransactionItem] = [
-        ExpenseTransactionItem(
-            tx_id=int(trow["tx_id"]),
-            occurred_at=date.fromisoformat(str(trow["occurred_at"])),
-            marketplace=str(trow["marketplace"]),
-            product_name=str(trow["product_name"]) if trow["product_name"] is not None else None,
-            sale_id=int(trow["sale_id"]) if trow["sale_id"] is not None else None,
-            category=str(trow["category"]),
-            category_label=CATEGORY_LABELS.get(str(trow["category"]), str(trow["category"])),
-            amount=kopeks_to_rub(int(trow["amount_kopeks"])),
-        )
-        for trow in tx_rows
-    ]
+    expense_transactions: list[ExpenseTransactionItem] = []
+    if sale_ids:
+        placeholders = ",".join("?" for _ in sale_ids)
+        tx_rows: list[sqlite3.Row] = conn.execute(
+            f"""
+            SELECT
+                ft.id AS tx_id,
+                ft.occurred_at AS occurred_at,
+                ft.marketplace AS marketplace,
+                p.name AS product_name,
+                ft.sale_id AS sale_id,
+                ft.category AS category,
+                ft.amount_kopeks AS amount_kopeks
+            FROM financial_transactions AS ft
+            LEFT JOIN products AS p ON p.id = ft.product_id
+            WHERE ft.sale_id IN ({placeholders})
+            ORDER BY ft.occurred_at ASC, ft.id ASC
+            """,
+            sale_ids,
+        ).fetchall()
+        expense_transactions = [
+            ExpenseTransactionItem(
+                tx_id=int(trow["tx_id"]),
+                occurred_at=date.fromisoformat(str(trow["occurred_at"])),
+                marketplace=str(trow["marketplace"]),
+                product_name=str(trow["product_name"])
+                if trow["product_name"] is not None
+                else None,
+                sale_id=int(trow["sale_id"]) if trow["sale_id"] is not None else None,
+                category=str(trow["category"]),
+                category_label=CATEGORY_LABELS.get(str(trow["category"]), str(trow["category"])),
+                amount=kopeks_to_rub(int(trow["amount_kopeks"])),
+            )
+            for trow in tx_rows
+        ]
 
     receipt_rows: list[sqlite3.Row] = conn.execute(
         """
@@ -801,7 +806,7 @@ def run_sql_report(
 ) -> SqlReportResponse:
     """Читает sql/report.sql с диска и исполняет его на текущей БД SQLite."""
     period: PeriodRange = _resolve_period_bounds(conn, date_from, date_to)
-    sql_path: Path = get_project_root() / "sql" / "report.sql"
+    sql_path: Path = get_sql_report_path()
     sql_query: str = sql_path.read_text(encoding="utf-8")
 
     raw_rows: list[sqlite3.Row] = conn.execute(
@@ -825,7 +830,9 @@ def run_sql_report(
             ads_rub=_format_sql_decimal(row["ads_rub"]),
             total_expenses_rub=_format_sql_decimal(row["total_expenses_rub"]),
             net_profit_rub=_format_sql_decimal(row["net_profit_rub"]),
-            margin_pct=_format_sql_decimal(row["margin_pct"]),
+            margin_pct=(
+                _format_sql_decimal(row["margin_pct"]) if row["margin_pct"] is not None else None
+            ),
         )
         for row in raw_rows
     ]

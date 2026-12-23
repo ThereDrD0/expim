@@ -86,6 +86,7 @@ def test_kopeks_rounding_parity_with_sql_report(
     assert Decimal(sql_row.fifo_cogs_rub) == py_row.fifo_cogs
     assert Decimal(sql_row.total_expenses_rub) == py_row.expenses_total
     assert Decimal(sql_row.net_profit_rub) == py_row.net_profit
+    assert sql_row.margin_pct is not None
     assert Decimal(sql_row.margin_pct) == py_row.margin_pct
     assert dash.accounting_invariant.is_balanced is True
 
@@ -242,11 +243,11 @@ def test_zero_price_loss_empty_and_inverted_periods(db_conn: sqlite3.Connection)
 
     zero_day = get_dashboard(db_conn, date_from=date(2026, 12, 8), date_to=date(2026, 12, 8))
     assert zero_day.kpi.revenue == Decimal("0.00")
-    assert zero_day.kpi.margin_pct == Decimal("0.00")
+    assert zero_day.kpi.margin_pct is None
     assert zero_day.kpi.net_profit == Decimal("-1100.00")
 
     zero_sql = run_sql_report(db_conn, date_from=date(2026, 12, 8), date_to=date(2026, 12, 8))
-    assert zero_sql.rows[0].margin_pct == "0.00"
+    assert zero_sql.rows[0].margin_pct is None
     assert zero_sql.rows[0].net_profit_rub == "-1100.00"
 
     empty_dash = get_dashboard(db_conn, date_from=date(2026, 11, 1), date_to=date(2026, 11, 10))
@@ -506,3 +507,100 @@ def test_api_crud_endpoints_and_404(client: TestClient) -> None:
     blocked_delete = client.delete("/api/receipts/2")
     assert blocked_delete.status_code == 422
     assert "Нельзя удалить поступление #2" in blocked_delete.json()["detail"]
+
+
+def test_backdated_wb_correction_after_manual_edit_and_zero_logistics(
+    client: TestClient,
+) -> None:
+    """Перерасчёт WB корректен и при снижении (без '+-'), и после обнуления логистики (не 409)."""
+    # (a) Редактируем логистику продажи 06.12 (sale_id=2) до 300 ₽
+    edit_300 = client.put(
+        "/api/sales/2",
+        json={
+            "sale_date": "2026-12-06",
+            "marketplace": "WB",
+            "operation_type": "sale",
+            "product_name": "Товар А",
+            "quantity": 1,
+            "unit_price": "1500.00",
+            "commission": "150.00",
+            "logistics": "300.00",
+            "ads": "100.00",
+        },
+    )
+    assert edit_300.status_code == 200
+
+    res_neg = client.post("/api/demo-backdated-update")
+    assert res_neg.status_code == 200
+    body_neg = res_neg.json()
+    assert body_neg["status"] == "updated_backdated"
+    assert body_neg["delta"] == "-120.00"
+    assert "(-120.00 ₽)" in body_neg["message"]
+    assert "+-" not in body_neg["message"]
+
+    # (b) Сбрасываем БД, обнуляем логистику 06.12 (удаляется строка расхода), затем перерасчёт WB
+    assert client.post("/api/reset").status_code == 200
+    edit_zero = client.put(
+        "/api/sales/2",
+        json={
+            "sale_date": "2026-12-06",
+            "marketplace": "WB",
+            "operation_type": "sale",
+            "product_name": "Товар А",
+            "quantity": 1,
+            "unit_price": "1500.00",
+            "commission": "150.00",
+            "logistics": "0.00",
+            "ads": "100.00",
+        },
+    )
+    assert edit_zero.status_code == 200
+
+    res_zero = client.post("/api/demo-backdated-update")
+    assert res_zero.status_code == 200
+    body_zero = res_zero.json()
+    assert body_zero["status"] == "updated_backdated"
+    assert body_zero["old_amount"] == "0.00"
+    assert body_zero["new_amount"] == "180.00"
+    assert body_zero["delta"] == "180.00"
+    assert "(+180.00 ₽)" in body_zero["message"]
+
+    dash = client.get("/api/dashboard").json()
+    assert dash["kpi"]["logistics_total"] == "400.00"
+    assert dash["kpi"]["net_profit"] == "1480.00"
+
+
+def test_expense_transactions_drilldown_matches_kpi_with_indirect_expenses(
+    db_conn: sqlite3.Connection,
+) -> None:
+    """Косвенный расход (sale_id IS NULL) не ломает равенство drill-down и KPI «Расходы»."""
+    db_conn.execute(
+        """
+        INSERT INTO financial_transactions (
+            marketplace, external_event_id, occurred_at,
+            product_id, sale_id, category, amount_kopeks
+        ) VALUES ('WB', 'indirect-storage-0612', '2026-12-06', NULL, NULL, 'storage', 50000)
+        """
+    )
+    db_conn.commit()
+
+    dash = get_dashboard(db_conn)
+    drilldown_sum: Decimal = sum((tx.amount for tx in dash.expense_transactions), Decimal("0.00"))
+    assert drilldown_sum == dash.kpi.expenses_total
+    assert all(tx.sale_id is not None for tx in dash.expense_transactions)
+
+
+def test_postgres_schema_supports_returns_multiline_orders_and_new_mp() -> None:
+    """Продакшен-DDL PostgreSQL поддерживает возвраты, многопозиционные заказы и новые МП."""
+    schema_path: Path = Path(__file__).resolve().parent.parent / "sql" / "schema_postgres.sql"
+    ddl: str = schema_path.read_text(encoding="utf-8")
+
+    assert "CHECK (code IN" not in ddl
+    assert "CHECK (code ~ '^[a-z][a-z0-9_]{1,31}$')" in ddl
+    assert "UNIQUE (marketplace_id, operation_type, external_order_id, external_line_id)" in ddl
+    assert "CHECK (quantity <> 0)" in ddl
+    assert "operation_type = 'return' AND revenue_rub <= 0" in ddl
+    assert "revenue_rub >= 0) ," not in ddl
+    assert "revenue_rub         NUMERIC(14, 2) NOT NULL CHECK (revenue_rub >= 0)" not in ddl
+    assert "records_skipped_duplicate" in ddl
+    assert "return_logistics_rub" in ddl

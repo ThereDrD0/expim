@@ -8,7 +8,7 @@ from decimal import Decimal
 
 import pytest
 
-from expim_analytics.analytics import add_receipt, add_sale, get_dashboard
+from expim_analytics.analytics import add_receipt, add_sale, get_dashboard, run_sql_report
 from expim_analytics.fifo import InsufficientStockError, InvalidReturnError
 from expim_analytics.models import ReceiptCreate, SaleCreate
 
@@ -213,8 +213,168 @@ def test_invalid_over_return_rejected_and_rolled_back(db_conn: sqlite3.Connectio
             ),
         )
 
-    assert "продано с учётом возвратов: 3 шт." in str(exc_info.value)
+    assert "продано с учётом возвратов: 2 шт." in str(exc_info.value)
+    assert "Ozon" in str(exc_info.value)
     dash = get_dashboard(db_conn)
     assert len(dash.sales_detail) == 3
     assert dash.kpi.revenue == Decimal("6900.00")
+    assert dash.accounting_invariant.is_balanced is True
+
+
+def test_return_margin_is_none_in_python_and_sql(db_conn: sqlite3.Connection) -> None:
+    """На убыточных возвратах и товаре без продаж маржа не определена (None, не +41%/+108%)."""
+    add_receipt(
+        db_conn,
+        ReceiptCreate(
+            received_date=date(2026, 12, 1),
+            product_name="Товар Без Продаж",
+            quantity=2,
+            unit_cost=Decimal("300.00"),
+        ),
+    )
+    add_sale(
+        db_conn,
+        SaleCreate(
+            sale_date=date(2026, 12, 8),
+            marketplace="WB",
+            operation_type="return",
+            return_restock=True,
+            product_name="Товар А",
+            quantity=1,
+            unit_price=Decimal("1500.00"),
+            return_logistics=Decimal("120.00"),
+        ),
+    )
+    add_sale(
+        db_conn,
+        SaleCreate(
+            sale_date=date(2026, 12, 9),
+            marketplace="Ozon",
+            operation_type="return",
+            return_restock=False,
+            product_name="Товар А",
+            quantity=1,
+            unit_price=Decimal("1500.00"),
+            return_logistics=Decimal("120.00"),
+        ),
+    )
+
+    full = get_dashboard(db_conn)
+    ret_restock = next(s for s in full.sales_detail if s.sale_date == date(2026, 12, 8))
+    ret_defect = next(s for s in full.sales_detail if s.sale_date == date(2026, 12, 9))
+    assert ret_restock.net_profit == Decimal("-620.00")
+    assert ret_restock.margin_pct is None
+    assert ret_defect.net_profit == Decimal("-1620.00")
+    assert ret_defect.margin_pct is None
+
+    no_sales_product = next(p for p in full.by_product if p.product_name == "Товар Без Продаж")
+    assert no_sales_product.margin_pct is None
+
+    day_restock = get_dashboard(db_conn, date_from=date(2026, 12, 8), date_to=date(2026, 12, 8))
+    assert day_restock.kpi.revenue == Decimal("-1500.00")
+    assert day_restock.kpi.margin_pct is None
+    assert day_restock.by_marketplace[0].margin_pct is None
+    prod_a_day = next(p for p in day_restock.by_product if p.product_name == "Товар А")
+    assert prod_a_day.margin_pct is None
+
+    sql_restock = run_sql_report(db_conn, date_from=date(2026, 12, 8), date_to=date(2026, 12, 8))
+    assert len(sql_restock.rows) == 1
+    assert sql_restock.rows[0].net_profit_rub == "-620.00"
+    assert sql_restock.rows[0].margin_pct is None
+
+    sql_defect = run_sql_report(db_conn, date_from=date(2026, 12, 9), date_to=date(2026, 12, 9))
+    assert len(sql_defect.rows) == 1
+    assert sql_defect.rows[0].net_profit_rub == "-1620.00"
+    assert sql_defect.rows[0].margin_pct is None
+
+
+def test_return_rejects_wrong_marketplace(db_conn: sqlite3.Connection) -> None:
+    """Нельзя оформить возврат на площадке WB, если товар продавался только на Ozon."""
+    with pytest.raises(InvalidReturnError) as exc_info:
+        add_sale(
+            db_conn,
+            SaleCreate(
+                sale_date=date(2026, 12, 8),
+                marketplace="WB",
+                operation_type="return",
+                return_restock=True,
+                product_name="Товар Б",
+                quantity=1,
+                unit_price=Decimal("1200.00"),
+            ),
+        )
+
+    assert "WB" in str(exc_info.value)
+    assert "продано с учётом возвратов: 0 шт." in str(exc_info.value)
+    dash = get_dashboard(db_conn)
+    assert len(dash.sales_detail) == 3
+    assert dash.kpi.revenue == Decimal("6900.00")
+    assert dash.accounting_invariant.is_balanced is True
+
+
+def test_defective_return_consumes_stack_before_restock_return(
+    db_conn: sqlite3.Connection,
+) -> None:
+    """Возврат в брак снимает верхний срез со стека, чтобы возврат в сток откатил более раннюю."""
+    add_receipt(
+        db_conn,
+        ReceiptCreate(
+            received_date=date(2026, 12, 1),
+            product_name="Товар Стек",
+            quantity=1,
+            unit_cost=Decimal("100.00"),
+        ),
+    )
+    add_receipt(
+        db_conn,
+        ReceiptCreate(
+            received_date=date(2026, 12, 2),
+            product_name="Товар Стек",
+            quantity=1,
+            unit_cost=Decimal("200.00"),
+        ),
+    )
+    add_sale(
+        db_conn,
+        SaleCreate(
+            sale_date=date(2026, 12, 3),
+            marketplace="Ozon",
+            product_name="Товар Стек",
+            quantity=2,
+            unit_price=Decimal("500.00"),
+        ),
+    )
+    # Возврат 1 шт. в брак: списывает из стека верхний срез (200 ₽), партия не восстанавливается
+    add_sale(
+        db_conn,
+        SaleCreate(
+            sale_date=date(2026, 12, 4),
+            marketplace="Ozon",
+            operation_type="return",
+            return_restock=False,
+            product_name="Товар Стек",
+            quantity=1,
+            unit_price=Decimal("500.00"),
+        ),
+    )
+    # Возврат 1 шт. в сток: должен восстановить оставшуюся на стеке партию (100 ₽), а не 200 ₽
+    add_sale(
+        db_conn,
+        SaleCreate(
+            sale_date=date(2026, 12, 5),
+            marketplace="Ozon",
+            operation_type="return",
+            return_restock=True,
+            product_name="Товар Стек",
+            quantity=1,
+            unit_price=Decimal("500.00"),
+        ),
+    )
+
+    dash = get_dashboard(db_conn)
+    item = next(p for p in dash.by_product if p.product_name == "Товар Стек")
+    assert item.units_sold == 0
+    assert item.fifo_cogs == Decimal("200.00")
+    assert item.stock_units == 1
+    assert item.stock_value == Decimal("100.00")
     assert dash.accounting_invariant.is_balanced is True
