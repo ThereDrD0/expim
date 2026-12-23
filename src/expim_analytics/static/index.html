@@ -18,11 +18,17 @@
       </div>
 
       <div class="actions">
-        <button class="btn btn-primary" id="btn-open-receipt" type="button">+ Поступление</button>
-        <button class="btn btn-primary" id="btn-open-sale" type="button">+ Продажа / Возврат</button>
-        <button class="btn btn-secondary" id="btn-demo-sync" type="button" title="Имитация загрузки новой продажи из Wildberries с защитой от дублей">Загрузить из WB (демо)</button>
-        <button class="btn btn-secondary" id="btn-demo-backdated" type="button" title="Имитация перерасчёта логистики Wildberries за 06.12 задним числом (50 ₽ → 180 ₽)">Перерасчёт WB (задним числом)</button>
-        <button class="btn btn-ghost" id="btn-reset" type="button">Сбросить</button>
+        <div class="actions-group" aria-label="Рабочие операции">
+          <button class="btn btn-primary" id="btn-open-receipt" type="button">+ Поступление</button>
+          <button class="btn btn-primary" id="btn-open-sale" type="button">+ Продажа / Возврат</button>
+        </div>
+        <span class="actions-divider" aria-hidden="true"></span>
+        <div class="actions-group" aria-label="Демо-симуляция интеграций">
+          <span class="actions-demo-label">Демо API:</span>
+          <button class="btn btn-secondary" id="btn-demo-sync" type="button" title="Имитация загрузки новой продажи из Wildberries с защитой от дублей">Загрузить из WB (демо)</button>
+          <button class="btn btn-secondary" id="btn-demo-backdated" type="button" title="Имитация перерасчёта логистики Wildberries за 06.12 задним числом (50 ₽ → 180 ₽)">Перерасчёт WB (задним числом)</button>
+          <button class="btn btn-ghost" id="btn-reset" type="button">Сбросить</button>
+        </div>
       </div>
     </header>
 
@@ -45,48 +51,48 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <section class="kpi-grid" aria-label="Ключевые показатели">
-      <article class="kpi-card kpi-clickable" data-drilldown="revenue" role="button" tabindex="0" title="Нажмите для расшифровки выручки по операциям">
+      <article class="kpi-card kpi-clickable" data-drilldown="revenue" role="button" tabindex="0" aria-label="Выручка за период — нажмите для расшифровки по операциям">
         <div class="kpi-head">
           <div class="kpi-label">Выручка за период</div>
           <span class="kpi-link">Подробнее ↗</span>
         </div>
-        <div class="kpi-value" id="kpi-revenue">—</div>
+        <div class="kpi-value explainable" id="kpi-revenue" data-tip="kpi:revenue">—</div>
         <div class="kpi-sub" id="kpi-units">—</div>
       </article>
 
-      <article class="kpi-card kpi-highlight kpi-clickable" data-drilldown="profit" role="button" tabindex="0" title="Нажмите для расшифровки вклада каждой операции в прибыль">
+      <article class="kpi-card kpi-highlight kpi-clickable" data-drilldown="profit" role="button" tabindex="0" aria-label="Чистая прибыль — нажмите для расшифровки вклада каждой операции">
         <div class="kpi-head">
           <div class="kpi-label">Чистая прибыль</div>
           <span class="kpi-link">Подробнее ↗</span>
         </div>
-        <div class="kpi-value" id="kpi-profit">—</div>
-        <div class="kpi-sub"><span id="kpi-margin" class="badge badge-green">маржа —</span></div>
+        <div class="kpi-value explainable" id="kpi-profit" data-tip="kpi:profit">—</div>
+        <div class="kpi-sub"><span id="kpi-margin" class="badge badge-green explainable" data-tip="kpi:margin">маржа —</span></div>
       </article>
 
-      <article class="kpi-card kpi-clickable" data-drilldown="cogs" role="button" tabindex="0" title="Нажмите для просмотра всех списаний и возвратов по партиям">
+      <article class="kpi-card kpi-clickable" data-drilldown="cogs" role="button" tabindex="0" aria-label="Себестоимость FIFO — нажмите для просмотра списаний по партиям">
         <div class="kpi-head">
           <div class="kpi-label">Себестоимость FIFO</div>
           <span class="kpi-link">Подробнее ↗</span>
         </div>
-        <div class="kpi-value" id="kpi-cogs">—</div>
+        <div class="kpi-value explainable" id="kpi-cogs" data-tip="kpi:cogs">—</div>
         <div class="kpi-sub">По всей истории поставок</div>
       </article>
 
-      <article class="kpi-card kpi-clickable" data-drilldown="expenses" role="button" tabindex="0" title="Нажмите для просмотра журнала всех расходов маркетплейсов">
+      <article class="kpi-card kpi-clickable" data-drilldown="expenses" role="button" tabindex="0" aria-label="Расходы маркетплейсов — нажмите для просмотра журнала расходов">
         <div class="kpi-head">
           <div class="kpi-label">Расходы маркетплейсов</div>
           <span class="kpi-link">Подробнее ↗</span>
         </div>
-        <div class="kpi-value" id="kpi-expenses">—</div>
+        <div class="kpi-value explainable" id="kpi-expenses" data-tip="kpi:expenses">—</div>
         <div class="kpi-sub" id="kpi-expenses-sub">—</div>
       </article>
 
-      <article class="kpi-card kpi-clickable" data-drilldown="inventory" role="button" tabindex="0" title="Нажмите для просмотра остатков по партиям и проверки баланса">
+      <article class="kpi-card kpi-clickable" data-drilldown="inventory" role="button" tabindex="0" aria-label="Деньги в остатках — нажмите для просмотра остатков по партиям">
         <div class="kpi-head">
           <div class="kpi-label">Деньги в остатках</div>
           <span class="kpi-link">Подробнее ↗</span>
         </div>
-        <div class="kpi-value" id="kpi-inventory">—</div>
+        <div class="kpi-value explainable" id="kpi-inventory" data-tip="kpi:inventory">—</div>
         <div class="kpi-sub" id="kpi-inventory-sub">—</div>
       </article>
     </section>
@@ -101,7 +107,7 @@
       <article class="card chart-card">
         <div class="card-header">
           <h2>Прибыль и расходы</h2>
-          <span class="muted">Каскад: от выручки к чистой прибыли</span>
+          <span class="muted">От выручки к чистой прибыли (₽ и % от выручки)</span>
         </div>
         <div class="chart-box">
           <canvas id="chart-pnl"></canvas>
@@ -299,6 +305,7 @@
                 <th class="num">Логистика</th>
                 <th class="num">Обр. лог.</th>
                 <th class="num">Реклама</th>
+                <th class="num">Итого расх.</th>
                 <th class="num">Прибыль</th>
                 <th class="num">Маржа %</th>
               </tr>
@@ -468,6 +475,8 @@
       </div>
     </div>
   </div>
+
+  <div id="formula-tooltip" class="formula-tooltip hidden" role="tooltip" aria-hidden="true"></div>
 
   <datalist id="products-datalist"></datalist>
 

@@ -51,7 +51,9 @@ function fmtRub(value) {
 }
 
 function fmtPct(value) {
-  const num = Number(value || 0);
+  if (value === null || value === undefined || value === "") return "—";
+  const num = Number(value);
+  if (Number.isNaN(num)) return "—";
   return num.toLocaleString("ru-RU", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
@@ -65,10 +67,27 @@ function fmtDate(iso) {
 }
 
 function marginBadgeClass(value) {
-  const num = Number(value || 0);
+  if (value === null || value === undefined || value === "") return "badge-neutral";
+  const num = Number(value);
+  if (Number.isNaN(num)) return "badge-neutral";
   if (num >= 20) return "badge-green";
   if (num >= 10) return "badge-amber";
   return "badge-red";
+}
+
+function expenseLoadBadgeClass(pct) {
+  if (pct === null || pct === undefined || Number.isNaN(pct)) return "badge-neutral";
+  if (pct < 20) return "badge-green";
+  if (pct < 25) return "badge-amber";
+  return "badge-red";
+}
+
+function formatProfitFormula(s) {
+  const cogsNum = Number(s.fifo_cogs);
+  if (cogsNum < 0) {
+    return `${fmtRub(s.revenue)} + ${fmtRub(Math.abs(cogsNum))} (возврат FIFO) − ${fmtRub(s.expenses.total)} (расходы) = <strong>${fmtRub(s.net_profit)}</strong>`;
+  }
+  return `${fmtRub(s.revenue)} − ${fmtRub(s.fifo_cogs)} (FIFO) − ${fmtRub(s.expenses.total)} (расходы) = <strong>${fmtRub(s.net_profit)}</strong>`;
 }
 
 function moneyClass(value) {
@@ -113,46 +132,88 @@ function findCanonicalProduct(rawName) {
   return dash.by_product.find((p) => normName(p.product_name) === key) || null;
 }
 
-function computeProductAvailability(productName, opDate, excludeSaleId) {
+function computeProductAvailability(productName, opDate, excludeSaleId, marketplace = "") {
   const dash = state.fullDashboard || state.lastDashboard;
   if (!dash || !productName || !opDate) {
-    return { exists: false, availableStock: 0, netSold: 0 };
+    return { exists: false, availableStock: 0, stockOnDate: 0, netSold: 0, netSoldOnDate: 0 };
   }
   const key = normName(productName);
   const existingProduct = dash.by_product.find((p) => normName(p.product_name) === key);
   if (!existingProduct) {
-    return { exists: false, availableStock: 0, netSold: 0 };
+    return { exists: false, availableStock: 0, stockOnDate: 0, netSold: 0, netSoldOnDate: 0 };
   }
 
-  let receivedUpToDate = 0;
+  const receiptsByDate = new Map();
+  const salesByDate = new Map();
+  const datesSet = new Set([opDate]);
+
   for (const r of dash.receipts) {
-    if (normName(r.product_name) === key && r.received_date <= opDate) {
-      receivedUpToDate += Number(r.quantity);
-    }
+    if (normName(r.product_name) !== key) continue;
+    datesSet.add(r.received_date);
+    receiptsByDate.set(r.received_date, (receiptsByDate.get(r.received_date) || 0) + Number(r.quantity));
   }
 
-  let netSoldUpToDate = 0;
-  let unreturnedDefects = 0;
   for (const s of dash.sales_detail) {
     if (excludeSaleId !== null && s.sale_id === excludeSaleId) continue;
-    if (normName(s.product_name) !== key || s.sale_date > opDate) continue;
-    const qty = Number(s.quantity);
-    if (s.operation_type === "sale") {
-      netSoldUpToDate += qty;
-    } else {
-      netSoldUpToDate -= qty;
-      if (!s.return_restock) {
-        unreturnedDefects += qty;
+    if (normName(s.product_name) !== key) continue;
+    datesSet.add(s.sale_date);
+    const list = salesByDate.get(s.sale_date) || [];
+    list.push(s);
+    salesByDate.set(s.sale_date, list);
+  }
+
+  const sortedDates = Array.from(datesSet).sort();
+  let stockBalance = 0;
+  let stockOnDate = 0;
+  let minFutureStock = Infinity;
+
+  let mpNetSoldBalance = 0;
+  let mpNetSoldOnDate = 0;
+  let minFutureNetSold = Infinity;
+
+  for (const d of sortedDates) {
+    stockBalance += receiptsByDate.get(d) || 0;
+    if (d === opDate) {
+      stockOnDate = stockBalance;
+    }
+    if (d >= opDate) {
+      minFutureStock = Math.min(minFutureStock, stockBalance);
+    }
+
+    const dayOps = (salesByDate.get(d) || []).slice().sort((a, b) => a.sale_id - b.sale_id);
+    for (const s of dayOps) {
+      const qty = Number(s.quantity);
+      if (s.operation_type === "sale") {
+        stockBalance -= qty;
+      } else if (s.return_restock) {
+        stockBalance += qty;
       }
+      if (d >= opDate) {
+        minFutureStock = Math.min(minFutureStock, stockBalance);
+      }
+
+      if (!marketplace || s.marketplace === marketplace) {
+        mpNetSoldBalance += s.operation_type === "sale" ? qty : -qty;
+      }
+    }
+
+    if (d === opDate) {
+      stockOnDate = stockBalance;
+      mpNetSoldOnDate = mpNetSoldBalance;
+    }
+    if (d >= opDate) {
+      minFutureStock = Math.min(minFutureStock, stockBalance);
+      minFutureNetSold = Math.min(minFutureNetSold, mpNetSoldBalance);
     }
   }
 
-  const availableStock = Math.max(0, receivedUpToDate - netSoldUpToDate - unreturnedDefects);
   return {
     exists: true,
     canonicalName: existingProduct.product_name,
-    availableStock,
-    netSold: Math.max(0, netSoldUpToDate),
+    availableStock: Math.max(0, minFutureStock === Infinity ? stockBalance : minFutureStock),
+    stockOnDate: Math.max(0, stockOnDate),
+    netSold: Math.max(0, minFutureNetSold === Infinity ? mpNetSoldBalance : minFutureNetSold),
+    netSoldOnDate: Math.max(0, mpNetSoldOnDate),
   };
 }
 
@@ -218,13 +279,14 @@ function updateSaleFormModeAndValidation() {
   const lossEl = document.getElementById("sale-loss-warning");
   const fd = new FormData(form);
   const opDate = String(fd.get("sale_date") || "");
+  const marketplace = String(fd.get("marketplace") || "");
   const rawName = String(fd.get("product_name") || "").trim();
   const qty = Number(fd.get("quantity") || 0);
   const unitPrice = Number(fd.get("unit_price") || 0);
 
   let blocked = false;
   if (rawName && opDate) {
-    const avail = computeProductAvailability(rawName, opDate, state.editingSaleId);
+    const avail = computeProductAvailability(rawName, opDate, state.editingSaleId, marketplace);
     if (!avail.exists) {
       infoEl.textContent = isReturn
         ? `Товара «${rawName}» ещё нет в учёте — оформить возврат невозможно.`
@@ -232,21 +294,27 @@ function updateSaleFormModeAndValidation() {
       infoEl.className = "live-info err";
       blocked = true;
     } else if (isReturn) {
+      const futureNote = avail.netSold < avail.netSoldOnDate
+        ? " (с учётом последующих возвратов)"
+        : "";
       if (qty > avail.netSold) {
-        infoEl.textContent = `На ${fmtDate(opDate)} продано с учётом возвратов: ${avail.netSold} шт. Нельзя оформить возврат на ${qty} шт.`;
+        infoEl.textContent = `На ${fmtDate(opDate)} на площадке ${marketplace} продано с учётом возвратов: ${avail.netSold} шт.${futureNote}. Нельзя оформить возврат на ${qty} шт.`;
         infoEl.className = "live-info err";
         blocked = true;
       } else {
-        infoEl.textContent = `На ${fmtDate(opDate)} по товару «${avail.canonicalName}» можно вернуть до ${avail.netSold} шт.`;
+        infoEl.textContent = `На ${fmtDate(opDate)} по товару «${avail.canonicalName}» на площадке ${marketplace} можно вернуть до ${avail.netSold} шт.${futureNote}`;
         infoEl.className = "live-info ok";
       }
     } else {
+      const futureNote = avail.availableStock < avail.stockOnDate
+        ? ` (на ${fmtDate(opDate)}: ${avail.stockOnDate} шт., но с учётом последующих продаж свободно ${avail.availableStock} шт.)`
+        : "";
       if (qty > avail.availableStock) {
-        infoEl.textContent = `На ${fmtDate(opDate)} на складе доступно: ${avail.availableStock} шт. Нельзя продать ${qty} шт.`;
+        infoEl.textContent = `На ${fmtDate(opDate)} на складе доступно: ${avail.availableStock} шт.${futureNote}. Нельзя продать ${qty} шт.`;
         infoEl.className = "live-info err";
         blocked = true;
       } else {
-        infoEl.textContent = `На ${fmtDate(opDate)} по товару «${avail.canonicalName}» на складе доступно: ${avail.availableStock} шт.`;
+        infoEl.textContent = `На ${fmtDate(opDate)} по товару «${avail.canonicalName}» на складе доступно: ${avail.availableStock} шт.${futureNote}`;
         infoEl.className = "live-info ok";
       }
     }
@@ -285,81 +353,87 @@ function renderCharts(data) {
   const pnlCtx = document.getElementById("chart-pnl");
   if (state.charts.pnl) state.charts.pnl.destroy();
 
-  // Настоящий каскадный Waterfall: Выручка -> −FIFO -> −расходы -> Чистая прибыль
+  // Горизонтальная диаграмма от нуля: Выручка, FIFO, Расходы МП и Чистая прибыль
   const revVal = Number(kpi.revenue);
   const cogsVal = Number(kpi.fifo_cogs);
+  const expVal = Number(kpi.expenses_total);
   const profitVal = Number(kpi.net_profit);
 
-  const wfLabels = ["Выручка", "− FIFO"];
-  const wfRanges = [[0, revVal]];
-  const wfDeltas = [revVal];
-  const wfColors = ["#2563eb"];
+  const pnlLabels = ["Выручка", "Себестоимость FIFO", "Расходы МП", "Чистая прибыль"];
+  const pnlValues = [revVal, cogsVal, expVal, profitVal];
+  const pnlColors = [
+    "#2563eb",
+    "#64748b",
+    "#d97706",
+    profitVal >= 0 ? "#059669" : "#dc2626",
+  ];
+  const pnlLabelStrings = pnlValues.map((val) => {
+    if (revVal > 0) {
+      const pct = Math.round((val * 100) / revVal);
+      return `${fmtRub(val)} (${pct}%)`;
+    }
+    return fmtRub(val);
+  });
 
-  let running = revVal;
-  const afterFifo = running - cogsVal;
-  wfRanges.push([Math.min(running, afterFifo), Math.max(running, afterFifo)]);
-  wfDeltas.push(-cogsVal);
-  wfColors.push("#64748b");
-  running = afterFifo;
-
-  const wfExpLabels = {
-    commission: "− Комиссия",
-    ads: "− Реклама",
-    logistics: "− Логистика",
-    return_logistics: "− Обр. лог.",
+  const pnlValueLabelsPlugin = {
+    id: "pnlValueLabels",
+    afterDatasetsDraw(chart) {
+      const { ctx, scales } = chart;
+      const meta = chart.getDatasetMeta(0);
+      if (!meta || !meta.data) return;
+      const zeroX = scales.x ? scales.x.getPixelForValue(0) : 0;
+      ctx.save();
+      ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      ctx.fillStyle = "#0f172a";
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      meta.data.forEach((bar, idx) => {
+        const text = pnlLabelStrings[idx];
+        if (!text) return;
+        const x = Math.max(bar.x, zeroX) + 8;
+        ctx.fillText(text, x, bar.y);
+      });
+      ctx.restore();
+    },
   };
-  for (const item of data.expense_breakdown) {
-    const val = Number(item.amount);
-    if (val <= 0) continue;
-    const nextVal = running - val;
-    wfLabels.push(wfExpLabels[item.category] || `− ${item.label}`);
-    wfRanges.push([Math.min(running, nextVal), Math.max(running, nextVal)]);
-    wfDeltas.push(-val);
-    wfColors.push(CAT_COLORS[item.category] || "#d97706");
-    running = nextVal;
-  }
-
-  wfLabels.push("Прибыль");
-  wfRanges.push([Math.min(0, profitVal), Math.max(0, profitVal)]);
-  wfDeltas.push(profitVal);
-  wfColors.push(profitVal >= 0 ? "#059669" : "#dc2626");
 
   state.charts.pnl = new Chart(pnlCtx, {
     type: "bar",
     data: {
-      labels: wfLabels,
+      labels: pnlLabels,
       datasets: [
         {
-          label: "Шаг, ₽",
-          data: wfRanges,
-          backgroundColor: wfColors,
-          borderRadius: 5,
-          borderSkipped: false,
+          label: "Сумма, ₽",
+          data: pnlValues,
+          backgroundColor: pnlColors,
+          borderRadius: 6,
+          barThickness: 26,
+          maxBarThickness: 32,
         },
       ],
     },
+    plugins: [pnlValueLabelsPlugin],
     options: {
+      indexAxis: "y",
       animation: { duration: 150 },
       responsive: true,
       maintainAspectRatio: false,
+      layout: { padding: { right: 112 } },
       plugins: {
         legend: { display: false },
         tooltip: {
           callbacks: {
-            label: (ctx) => {
-              const delta = wfDeltas[ctx.dataIndex];
-              if (ctx.dataIndex === 0 || ctx.dataIndex === wfDeltas.length - 1) {
-                return fmtRub(delta);
-              }
-              return delta >= 0 ? `+${fmtRub(delta)}` : `−${fmtRub(Math.abs(delta))}`;
-            },
+            label: (ctx) => pnlLabelStrings[ctx.dataIndex] || fmtRub(ctx.parsed.x),
           },
         },
       },
       scales: {
-        y: {
+        x: {
           beginAtZero: true,
           ticks: { callback: (val) => `${Number(val).toLocaleString("ru-RU")} ₽` },
+        },
+        y: {
+          grid: { display: false },
         },
       },
     },
@@ -549,11 +623,11 @@ function renderSalesTable(data) {
             <td><span class="tag ${tagCls}">${esc(s.marketplace)}</span></td>
             <td><strong>${esc(s.product_name)}</strong></td>
             <td class="num ${isReturn ? "val-neg" : ""}">${isReturn ? `−${s.quantity}` : s.quantity} шт.</td>
-            <td class="num ${moneyClass(s.revenue)}">${fmtRub(s.revenue)}</td>
-            <td class="num ${moneyClass(s.fifo_cogs)}">${fmtRub(s.fifo_cogs)}</td>
-            <td class="num">${fmtRub(s.expenses.total)}</td>
-            <td class="num ${moneyClass(s.net_profit)}"><strong>${fmtRub(s.net_profit)}</strong></td>
-            <td class="num"><span class="badge ${marginBadgeClass(s.margin_pct)}">${fmtPct(s.margin_pct)}</span></td>
+            <td class="num ${moneyClass(s.revenue)}"><span class="explainable" data-tip="sale:revenue:${s.sale_id}">${fmtRub(s.revenue)}</span></td>
+            <td class="num ${moneyClass(s.fifo_cogs)}"><span class="explainable" data-tip="sale:fifo:${s.sale_id}">${fmtRub(s.fifo_cogs)}</span></td>
+            <td class="num"><span class="explainable" data-tip="sale:expenses:${s.sale_id}">${fmtRub(s.expenses.total)}</span></td>
+            <td class="num ${moneyClass(s.net_profit)}"><span class="explainable" data-tip="sale:profit:${s.sale_id}"><strong>${fmtRub(s.net_profit)}</strong></span></td>
+            <td class="num"><span class="badge ${marginBadgeClass(s.margin_pct)} explainable" data-tip="sale:margin:${s.sale_id}">${fmtPct(s.margin_pct)}</span></td>
             <td class="num">
               <button class="icon-btn" type="button" data-edit-sale="${s.sale_id}" title="Редактировать операцию">✎</button>
               <button class="icon-btn icon-btn-danger" type="button" data-delete-sale="${s.sale_id}" title="Удалить операцию">🗑</button>
@@ -579,7 +653,7 @@ function renderSalesTable(data) {
                 <div class="detail-box">
                   <h4>Итоговая формула прибыли</h4>
                   <div class="formula">
-                    ${fmtRub(s.revenue)} − (${fmtRub(s.fifo_cogs)}) (FIFO) − ${fmtRub(s.expenses.total)} (расходы) = <strong>${fmtRub(s.net_profit)}</strong>
+                    ${formatProfitFormula(s)}
                   </div>
                   <p class="muted" style="margin:6px 0 0">Цена за 1 шт.: ${fmtRub(s.unit_price)} · Маржа: ${fmtPct(s.margin_pct)}</p>
                 </div>
@@ -592,6 +666,7 @@ function renderSalesTable(data) {
 }
 
 function renderDashboard(data) {
+  hideFormulaTooltip();
   state.lastDashboard = data;
   state.dateFrom = data.period.date_from;
   state.dateTo = data.period.date_to;
@@ -609,8 +684,8 @@ function renderDashboard(data) {
   document.getElementById("kpi-profit").textContent = fmtRub(kpi.net_profit);
 
   const marginEl = document.getElementById("kpi-margin");
-  marginEl.textContent = `маржа ${fmtPct(kpi.margin_pct)}`;
-  marginEl.className = `badge ${marginBadgeClass(kpi.margin_pct)}`;
+  marginEl.textContent = kpi.margin_pct === null ? "маржа —" : `маржа ${fmtPct(kpi.margin_pct)}`;
+  marginEl.className = `badge ${marginBadgeClass(kpi.margin_pct)} explainable`;
 
   document.getElementById("kpi-cogs").textContent = fmtRub(kpi.fifo_cogs);
   document.getElementById("kpi-expenses").textContent = fmtRub(kpi.expenses_total);
@@ -646,30 +721,17 @@ function renderDashboard(data) {
   tbodyProducts.innerHTML = data.by_product
     .map((p) => {
       const selectedCls = state.selectedProduct === p.product_name ? "selected" : "";
-      const marginNum = Number(p.margin_pct);
-      const bulletWidthPct = Math.max(0, Math.min(100, (marginNum / 40) * 100));
-      const bulletColorCls = marginNum >= 20 ? "good" : marginNum >= 10 ? "mid" : "low";
+      const marginCellHtml = `<span class="badge ${marginBadgeClass(p.margin_pct)} explainable" data-tip="product:margin:${p.product_id}">${fmtPct(p.margin_pct)}</span>`;
       return `
-      <tr class="product-row ${selectedCls}" data-product-name="${esc(p.product_name)}" title="Нажмите, чтобы отфильтровать операции по «${esc(p.product_name)}»">
+      <tr class="product-row ${selectedCls}" data-product-name="${esc(p.product_name)}">
         <td><strong>${esc(p.product_name)}</strong></td>
         <td class="num">${p.units_sold} шт.</td>
-        <td class="num">${fmtRub(p.revenue)}</td>
-        <td class="num">${fmtRub(p.fifo_cogs)}</td>
-        <td class="num">${fmtRub(p.expenses_total)}</td>
-        <td class="num ${moneyClass(p.net_profit)}"><strong>${fmtRub(p.net_profit)}</strong></td>
-        <td class="num">
-          <div class="bullet-cell" title="Маржа ${fmtPct(p.margin_pct)} · целевой ориентир 20%">
-            <span class="bullet-track">
-              <span class="bullet-zone-red"></span>
-              <span class="bullet-zone-amber"></span>
-              <span class="bullet-zone-green"></span>
-              <span class="bullet-bar ${bulletColorCls}" style="width:${bulletWidthPct.toFixed(1)}%"></span>
-              <span class="bullet-target"></span>
-            </span>
-            <span class="badge ${marginBadgeClass(p.margin_pct)}">${fmtPct(p.margin_pct)}</span>
-          </div>
-        </td>
-        <td class="num">${p.stock_units} шт. (${fmtRub(p.stock_value)})</td>
+        <td class="num"><span class="explainable" data-tip="product:revenue:${p.product_id}">${fmtRub(p.revenue)}</span></td>
+        <td class="num"><span class="explainable" data-tip="product:fifo:${p.product_id}">${fmtRub(p.fifo_cogs)}</span></td>
+        <td class="num"><span class="explainable" data-tip="product:expenses:${p.product_id}">${fmtRub(p.expenses_total)}</span></td>
+        <td class="num ${moneyClass(p.net_profit)}"><span class="explainable" data-tip="product:profit:${p.product_id}"><strong>${fmtRub(p.net_profit)}</strong></span></td>
+        <td class="num">${marginCellHtml}</td>
+        <td class="num"><span class="explainable" data-tip="product:stock:${p.product_id}">${p.stock_units} шт. (${fmtRub(p.stock_value)})</span></td>
       </tr>`;
     })
     .join("");
@@ -680,16 +742,16 @@ function renderDashboard(data) {
         .map((m) => {
           const tagCls = m.marketplace === "Ozon" ? "tag-ozon" : "tag-wb";
           const revNum = Number(m.revenue);
-          const expSharePct = revNum > 0 ? (Number(m.expenses_total) * 100) / revNum : 0;
+          const expSharePct = revNum > 0 ? (Number(m.expenses_total) * 100) / revNum : null;
           return `
           <tr>
             <td><span class="tag ${tagCls}">${esc(m.marketplace)}</span></td>
             <td class="num">${m.units_sold}</td>
             <td class="num">${fmtRub(m.revenue)}</td>
-            <td class="num">${fmtRub(m.expenses_total)}</td>
-            <td class="num"><span class="badge ${expSharePct >= 25 ? "badge-red" : "badge-amber"}">${fmtPct(expSharePct)}</span></td>
-            <td class="num ${moneyClass(m.net_profit)}"><strong>${fmtRub(m.net_profit)}</strong></td>
-            <td class="num"><span class="badge ${marginBadgeClass(m.margin_pct)}">${fmtPct(m.margin_pct)}</span></td>
+            <td class="num"><span class="explainable" data-tip="mp:expenses:${esc(m.marketplace)}">${fmtRub(m.expenses_total)}</span></td>
+            <td class="num"><span class="badge ${expenseLoadBadgeClass(expSharePct)} explainable" data-tip="mp:expshare:${esc(m.marketplace)}">${fmtPct(expSharePct)}</span></td>
+            <td class="num ${moneyClass(m.net_profit)}"><span class="explainable" data-tip="mp:profit:${esc(m.marketplace)}"><strong>${fmtRub(m.net_profit)}</strong></span></td>
+            <td class="num"><span class="badge ${marginBadgeClass(m.margin_pct)} explainable" data-tip="mp:margin:${esc(m.marketplace)}">${fmtPct(m.margin_pct)}</span></td>
           </tr>`;
         })
         .join("")
@@ -736,7 +798,7 @@ function renderDashboard(data) {
             <td class="num">${lot.quantity_consumed} шт.</td>
             <td class="num"><strong>${lot.quantity_remaining} шт.</strong></td>
             <td class="num">${fmtRub(lot.unit_cost)}</td>
-            <td class="num"><strong>${fmtRub(lot.remaining_value)}</strong></td>
+            <td class="num"><span class="explainable" data-tip="lot:remaining:${lot.lot_id}"><strong>${fmtRub(lot.remaining_value)}</strong></span></td>
             <td>
               <span class="progress" title="Списано ${pctUsed}%">
                 <span class="progress-fill ${pctUsed === 100 ? "done" : ""}" style="width:${Math.max(0, Math.min(100, pctUsed))}%"></span>
@@ -788,12 +850,13 @@ function renderSqlReport(report) {
           <td class="num">${fmtRub(r.logistics_rub)}</td>
           <td class="num">${fmtRub(r.return_logistics_rub)}</td>
           <td class="num">${fmtRub(r.ads_rub)}</td>
+          <td class="num">${fmtRub(r.total_expenses_rub)}</td>
           <td class="num ${moneyClass(r.net_profit_rub)}"><strong>${fmtRub(r.net_profit_rub)}</strong></td>
           <td class="num">${fmtPct(r.margin_pct)}</td>
         </tr>`
         )
         .join("")
-    : `<tr><td colspan="11" class="muted">За выбранный период данных нет.</td></tr>`;
+    : `<tr><td colspan="12" class="muted">За выбранный период данных нет.</td></tr>`;
   document.getElementById("sql-source-code").textContent = report.sql_query;
 }
 
@@ -990,7 +1053,523 @@ async function reloadAll() {
   renderSqlReport(sqlReport);
 }
 
+const tooltipState = {
+  timer: null,
+  activeTarget: null,
+};
+
+function fmtCompactRub(value) {
+  const num = Number(value || 0);
+  return num.toLocaleString("ru-RU", {
+    minimumFractionDigits: num % 1 === 0 ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function ftRow(label, val, valCls = "") {
+  return `<div class="ft-row"><span class="ft-label">${label}</span><span class="ft-val ${valCls}">${val}</span></div>`;
+}
+
+function ftNegRub(value) {
+  const num = Math.abs(Number(value || 0));
+  return num === 0 ? "0 ₽" : `−${fmtRub(num)}`;
+}
+
+function ftFifoLine(cogsVal) {
+  const num = Number(cogsVal || 0);
+  if (num < 0) {
+    return ftRow("+ Возврат FIFO", `+${fmtRub(Math.abs(num))}`, "ft-pos");
+  }
+  return ftRow("− Себестоимость FIFO", ftNegRub(num));
+}
+
+function fmtFifoOpRow(s) {
+  const dt = fmtDate(s.sale_date).slice(0, 5);
+  const isReturn = s.operation_type === "return";
+  const prefix = isReturn ? `${dt} ${esc(s.marketplace)} возврат (${s.quantity} шт.)` : `${dt} ${esc(s.marketplace)} (${s.quantity} шт.)`;
+  if (!s.fifo_slices || s.fifo_slices.length === 0) {
+    return ftRow(`${prefix}: брак`, "0 ₽", "ft-muted");
+  }
+  const parts = s.fifo_slices
+    .map((sl) => `${Math.abs(sl.quantity)}×${fmtCompactRub(sl.unit_cost)}`)
+    .join(" + ");
+  const cogsNum = Number(s.fifo_cogs);
+  const valStr = cogsNum < 0 ? `−${fmtRub(Math.abs(cogsNum))}` : fmtRub(cogsNum);
+  const valCls = cogsNum < 0 ? "ft-pos" : "";
+  return ftRow(`${prefix}: ${parts}`, valStr, valCls);
+}
+
+function ftLimitedList(items, limit, renderFn, overflowLabel) {
+  const head = items.slice(0, limit).map(renderFn).join("");
+  const rest = items.length - limit;
+  if (rest > 0) {
+    return head + `<div class="ft-row ft-muted"><span>… ещё ${rest} ${overflowLabel}</span><span></span></div>`;
+  }
+  return head;
+}
+
+function ftProfitLines(rev, cogs, comm, log, retLog, ads, other, profit, margin) {
+  const rows = [
+    ftRow("Выручка", fmtRub(rev), Number(rev) < 0 ? "ft-neg" : ""),
+    ftFifoLine(cogs),
+  ];
+  if (Number(comm) > 0) rows.push(ftRow("− Комиссия", ftNegRub(comm)));
+  if (Number(log) > 0) rows.push(ftRow("− Логистика", ftNegRub(log)));
+  if (Number(retLog) > 0) rows.push(ftRow("− Обр. логистика", ftNegRub(retLog)));
+  if (Number(ads) > 0) rows.push(ftRow("− Реклама", ftNegRub(ads)));
+  if (Number(other) > 0) rows.push(ftRow("− Прочие расходы", ftNegRub(other)));
+  const marginSuffix = margin !== null && margin !== undefined ? ` (${fmtPct(margin)})` : "";
+  const profitCls = Number(profit) < 0 ? "ft-neg" : "ft-pos";
+  rows.push(`<div class="ft-divider"></div>`);
+  rows.push(`<div class="ft-row ft-total"><span>= Чистая прибыль</span><span class="ft-val ${profitCls}">${fmtRub(profit)}${marginSuffix}</span></div>`);
+  return rows.join("");
+}
+
+function ftMarginBody(title, profit, rev, cogs, expTotal, margin) {
+  if (margin === null || margin === undefined) {
+    return `
+      <div class="ft-title">${title}</div>
+      <div class="ft-sub">Маржа = Прибыль / Выручка × 100%</div>
+      <div class="ft-muted">При нулевой или отрицательной выручке (${fmtRub(rev)}) маржа экономически не определена.</div>`;
+  }
+  const profitCls = Number(profit) < 0 ? "ft-neg" : "ft-pos";
+  return `
+    <div class="ft-title">${title}</div>
+    <div class="ft-sub">Маржа = Прибыль / Выручка × 100%</div>
+    <div class="ft-rows">
+      ${ftRow("Прибыль", fmtRub(profit), profitCls)}
+      ${ftRow("Выручка", fmtRub(rev))}
+      <div class="ft-divider"></div>
+      <div class="ft-row ft-total"><span>${fmtRub(profit)} / ${fmtRub(rev)} × 100%</span><span class="ft-val ${profitCls}">${fmtPct(margin)}</span></div>
+    </div>
+    <div class="ft-foot">${fmtRub(rev)} ${Number(cogs) < 0 ? `+ ${fmtRub(Math.abs(Number(cogs)))}` : `− ${fmtRub(cogs)}`} FIFO − ${fmtRub(expTotal)} расх. · цель ≥ 20%</div>`;
+}
+
+function buildFormulaTooltipHtml(tipSpec, data) {
+  if (!tipSpec || !data) return "";
+  const kpi = data.kpi;
+  const periodLabel = `${fmtDate(data.period.date_from)} — ${fmtDate(data.period.date_to)}`;
+
+  if (tipSpec === "kpi:revenue") {
+    const ops = data.sales_detail;
+    const rows = ops.length
+      ? ftLimitedList(
+          ops,
+          6,
+          (s) => {
+            const dt = fmtDate(s.sale_date).slice(0, 5);
+            const signQty = s.operation_type === "return" ? `−${s.quantity}` : `${s.quantity}`;
+            const revCls = Number(s.revenue) < 0 ? "ft-neg" : "";
+            return ftRow(`${dt} ${esc(s.marketplace)} · ${esc(s.product_name)} (${signQty} шт.)`, fmtRub(s.revenue), revCls);
+          },
+          "опер."
+        )
+      : `<div class="ft-muted">За период операций нет.</div>`;
+    return `
+      <div class="ft-title">Выручка за период</div>
+      <div class="ft-sub">${periodLabel}</div>
+      <div class="ft-rows">${rows}</div>
+      <div class="ft-divider"></div>
+      <div class="ft-row ft-total"><span>Итого выручка</span><span class="ft-val">${fmtRub(kpi.revenue)}</span></div>
+      <div class="ft-foot">Кликните по карточке для полного списка</div>`;
+  }
+
+  if (tipSpec === "kpi:profit") {
+    const otherExp =
+      Number(kpi.expenses_total) -
+      Number(kpi.commission_total) -
+      Number(kpi.logistics_total) -
+      Number(kpi.return_logistics_total) -
+      Number(kpi.ads_total);
+    return `
+      <div class="ft-title">Расчёт чистой прибыли</div>
+      <div class="ft-sub">${periodLabel}</div>
+      <div class="ft-rows">
+        ${ftProfitLines(kpi.revenue, kpi.fifo_cogs, kpi.commission_total, kpi.logistics_total, kpi.return_logistics_total, kpi.ads_total, otherExp, kpi.net_profit, kpi.margin_pct)}
+      </div>
+      <div class="ft-foot">Кликните по карточке для расшифровки по операциям</div>`;
+  }
+
+  if (tipSpec === "kpi:margin") {
+    return ftMarginBody("Маржа за период", kpi.net_profit, kpi.revenue, kpi.fifo_cogs, kpi.expenses_total, kpi.margin_pct);
+  }
+
+  if (tipSpec === "kpi:cogs") {
+    const ops = data.sales_detail;
+    const rows = ops.length
+      ? ftLimitedList(ops, 6, fmtFifoOpRow, "опер.")
+      : `<div class="ft-muted">Списаний за период нет.</div>`;
+    return `
+      <div class="ft-title">Себестоимость FIFO за период</div>
+      <div class="ft-sub">Списания по хронологии партий (${periodLabel})</div>
+      <div class="ft-rows">${rows}</div>
+      <div class="ft-divider"></div>
+      <div class="ft-row ft-total"><span>Итого списано FIFO</span><span class="ft-val">${fmtRub(kpi.fifo_cogs)}</span></div>
+      <div class="ft-foot">Кликните для полной таблицы списаний по партиям</div>`;
+  }
+
+  if (tipSpec === "kpi:expenses") {
+    const rows = data.expense_breakdown.length
+      ? data.expense_breakdown
+          .map((e) => ftRow(`${esc(e.label)} (${fmtPct(e.share_pct)})`, fmtRub(e.amount)))
+          .join("")
+      : `<div class="ft-muted">Расходов за период нет.</div>`;
+    return `
+      <div class="ft-title">Расходы маркетплейсов</div>
+      <div class="ft-sub">${periodLabel}</div>
+      <div class="ft-rows">${rows}</div>
+      <div class="ft-divider"></div>
+      <div class="ft-row ft-total"><span>Итого расходы</span><span class="ft-val">${fmtRub(kpi.expenses_total)}</span></div>
+      <div class="ft-foot">Кликните для построчного журнала удержаний</div>`;
+  }
+
+  if (tipSpec === "kpi:inventory") {
+    const active = data.inventory_lots.filter((l) => l.quantity_remaining > 0);
+    const rows = active.length
+      ? ftLimitedList(
+          active,
+          6,
+          (l) => ftRow(`#${l.lot_id} ${fmtDate(l.received_date).slice(0, 5)} · ${esc(l.product_name)} (${l.quantity_remaining}×${fmtCompactRub(l.unit_cost)})`, fmtRub(l.remaining_value)),
+          "партий"
+        )
+      : `<div class="ft-muted">Все партии полностью распроданы.</div>`;
+    return `
+      <div class="ft-title">Деньги в остатках на ${fmtDate(data.period.date_to)}</div>
+      <div class="ft-rows">${rows}</div>
+      <div class="ft-divider"></div>
+      <div class="ft-row ft-total"><span>Итого (${kpi.inventory_units} шт.)</span><span class="ft-val">${fmtRub(kpi.inventory_value)}</span></div>
+      <div class="ft-foot">Кликните для проверки баланса закупок</div>`;
+  }
+
+  const parts = tipSpec.split(":");
+  const scope = parts[0];
+  const metric = parts[1];
+  const rawId = parts.slice(2).join(":");
+
+  if (scope === "product") {
+    const pid = Number(rawId);
+    const p = data.by_product.find((item) => item.product_id === pid);
+    if (!p) return "";
+    const ops = data.sales_detail.filter((s) => s.product_name === p.product_name);
+
+    if (metric === "revenue") {
+      const rows = ops.length
+        ? ftLimitedList(
+            ops,
+            6,
+            (s) => ftRow(`${fmtDate(s.sale_date).slice(0, 5)} ${esc(s.marketplace)} (${s.operation_type === "return" ? `−${s.quantity}` : s.quantity}×${fmtCompactRub(s.unit_price)})`, fmtRub(s.revenue), Number(s.revenue) < 0 ? "ft-neg" : ""),
+            "опер."
+          )
+        : `<div class="ft-muted">За выбранный период продаж нет.</div>`;
+      return `
+        <div class="ft-title">Выручка · ${esc(p.product_name)}</div>
+        <div class="ft-rows">${rows}</div>
+        <div class="ft-divider"></div>
+        <div class="ft-row ft-total"><span>Итого выручка</span><span class="ft-val">${fmtRub(p.revenue)}</span></div>`;
+    }
+
+    if (metric === "fifo") {
+      const rows = ops.length
+        ? ftLimitedList(ops, 6, fmtFifoOpRow, "опер.")
+        : `<div class="ft-muted">За выбранный период списаний нет.</div>`;
+      return `
+        <div class="ft-title">Себестоимость FIFO · ${esc(p.product_name)}</div>
+        <div class="ft-rows">${rows}</div>
+        <div class="ft-divider"></div>
+        <div class="ft-row ft-total"><span>Итого списано</span><span class="ft-val">${fmtRub(p.fifo_cogs)}</span></div>`;
+    }
+
+    if (metric === "expenses") {
+      const sums = { comm: 0, log: 0, retLog: 0, ads: 0, other: 0 };
+      for (const s of ops) {
+        sums.comm += Number(s.expenses.commission);
+        sums.log += Number(s.expenses.logistics);
+        sums.retLog += Number(s.expenses.return_logistics);
+        sums.ads += Number(s.expenses.ads);
+        sums.other += Number(s.expenses.other);
+      }
+      const rows = [];
+      if (sums.comm > 0) rows.push(ftRow("Комиссия МП", fmtRub(sums.comm)));
+      if (sums.log > 0) rows.push(ftRow("Логистика", fmtRub(sums.log)));
+      if (sums.retLog > 0) rows.push(ftRow("Обратная логистика", fmtRub(sums.retLog)));
+      if (sums.ads > 0) rows.push(ftRow("Реклама", fmtRub(sums.ads)));
+      if (sums.other > 0) rows.push(ftRow("Прочие расходы", fmtRub(sums.other)));
+      return `
+        <div class="ft-title">Расходы · ${esc(p.product_name)}</div>
+        <div class="ft-rows">${rows.join("") || `<div class="ft-muted">Расходов за период нет.</div>`}</div>
+        <div class="ft-divider"></div>
+        <div class="ft-row ft-total"><span>Итого расходы</span><span class="ft-val">${fmtRub(p.expenses_total)}</span></div>`;
+    }
+
+    if (metric === "profit") {
+      const sums = { comm: 0, log: 0, retLog: 0, ads: 0, other: 0 };
+      for (const s of ops) {
+        sums.comm += Number(s.expenses.commission);
+        sums.log += Number(s.expenses.logistics);
+        sums.retLog += Number(s.expenses.return_logistics);
+        sums.ads += Number(s.expenses.ads);
+        sums.other += Number(s.expenses.other);
+      }
+      return `
+        <div class="ft-title">${esc(p.product_name)} · Расчёт чистой прибыли</div>
+        <div class="ft-rows">
+          ${ftProfitLines(p.revenue, p.fifo_cogs, sums.comm, sums.log, sums.retLog, sums.ads, sums.other, p.net_profit, p.margin_pct)}
+        </div>`;
+    }
+
+    if (metric === "margin") {
+      return ftMarginBody(`Маржа · ${esc(p.product_name)}`, p.net_profit, p.revenue, p.fifo_cogs, p.expenses_total, p.margin_pct);
+    }
+
+    if (metric === "stock") {
+      const lots = data.inventory_lots.filter((l) => l.product_name === p.product_name);
+      const rows = lots.length
+        ? lots
+            .slice()
+            .sort((a, b) => (b.quantity_remaining > 0 ? 1 : 0) - (a.quantity_remaining > 0 ? 1 : 0) || b.lot_id - a.lot_id)
+            .slice(0, 6)
+            .map((l) => {
+              const dt = fmtDate(l.received_date).slice(0, 5);
+              if (l.quantity_remaining <= 0) {
+                return ftRow(`Партия #${l.lot_id} (${dt})`, "0 шт. (списана)", "ft-muted");
+              }
+              return ftRow(`Партия #${l.lot_id} (${dt}): ${l.quantity_remaining} шт. × ${fmtCompactRub(l.unit_cost)}`, fmtRub(l.remaining_value));
+            })
+            .join("")
+        : `<div class="ft-muted">Поступлений до ${fmtDate(data.period.date_to)} нет.</div>`;
+      return `
+        <div class="ft-title">Остаток на ${fmtDate(data.period.date_to)} · ${esc(p.product_name)}</div>
+        <div class="ft-rows">${rows}</div>
+        <div class="ft-divider"></div>
+        <div class="ft-row ft-total"><span>Итого на складе (${p.stock_units} шт.)</span><span class="ft-val">${fmtRub(p.stock_value)}</span></div>`;
+    }
+  }
+
+  if (scope === "mp") {
+    const m = data.by_marketplace.find((item) => item.marketplace === rawId);
+    if (!m) return "";
+    const otherExp =
+      Number(m.expenses_total) - Number(m.commission) - Number(m.logistics) - Number(m.ads);
+
+    if (metric === "expenses") {
+      const rows = [];
+      if (Number(m.commission) > 0) rows.push(ftRow("Комиссия МП", fmtRub(m.commission)));
+      if (Number(m.logistics) > 0) rows.push(ftRow("Логистика (вкл. обр.)", fmtRub(m.logistics)));
+      if (Number(m.ads) > 0) rows.push(ftRow("Реклама", fmtRub(m.ads)));
+      if (otherExp > 0) rows.push(ftRow("Прочие расходы", fmtRub(otherExp)));
+      return `
+        <div class="ft-title">Расходы · ${esc(m.marketplace)}</div>
+        <div class="ft-rows">${rows.join("") || `<div class="ft-muted">Расходов нет.</div>`}</div>
+        <div class="ft-divider"></div>
+        <div class="ft-row ft-total"><span>Итого расходы</span><span class="ft-val">${fmtRub(m.expenses_total)}</span></div>`;
+    }
+
+    if (metric === "expshare") {
+      const revNum = Number(m.revenue);
+      const pct = revNum > 0 ? (Number(m.expenses_total) * 100) / revNum : null;
+      if (pct === null) {
+        return `
+          <div class="ft-title">Доля расходов · ${esc(m.marketplace)}</div>
+          <div class="ft-sub">Расходы / Выручка × 100%</div>
+          <div class="ft-muted">При нулевой или отрицательной выручке (${fmtRub(m.revenue)}) доля не определена.</div>`;
+      }
+      return `
+        <div class="ft-title">Доля расходов · ${esc(m.marketplace)}</div>
+        <div class="ft-sub">Расходы / Выручка × 100%</div>
+        <div class="ft-rows">
+          ${ftRow("Расходы площадки", fmtRub(m.expenses_total))}
+          ${ftRow("Выручка площадки", fmtRub(m.revenue))}
+          <div class="ft-divider"></div>
+          <div class="ft-row ft-total"><span>${fmtRub(m.expenses_total)} / ${fmtRub(m.revenue)} × 100%</span><span class="ft-val">${fmtPct(pct)}</span></div>
+        </div>
+        <div class="ft-foot">Пороги: &lt; 20% хорошо · 20–25% внимание · ≥ 25% высоко</div>`;
+    }
+
+    if (metric === "profit") {
+      return `
+        <div class="ft-title">${esc(m.marketplace)} · Расчёт чистой прибыли</div>
+        <div class="ft-rows">
+          ${ftProfitLines(m.revenue, m.fifo_cogs, m.commission, m.logistics, 0, m.ads, otherExp, m.net_profit, m.margin_pct)}
+        </div>`;
+    }
+
+    if (metric === "margin") {
+      return ftMarginBody(`Маржа · ${esc(m.marketplace)}`, m.net_profit, m.revenue, m.fifo_cogs, m.expenses_total, m.margin_pct);
+    }
+  }
+
+  if (scope === "lot" && metric === "remaining") {
+    const lotId = Number(rawId);
+    const lot = data.inventory_lots.find((l) => l.lot_id === lotId);
+    if (!lot) return "";
+    return `
+      <div class="ft-title">Партия #${lot.lot_id} · ${esc(lot.product_name)}</div>
+      <div class="ft-sub">Поступление от ${fmtDate(lot.received_date)}</div>
+      <div class="ft-rows">
+        ${ftRow(`Закуплено (${lot.quantity_received} шт. × ${fmtCompactRub(lot.unit_cost)})`, fmtRub(lot.total_received_value))}
+        ${ftRow("Списано по FIFO", `${lot.quantity_consumed} шт.`)}
+        ${ftRow(`Осталось на ${fmtDate(data.period.date_to)}`, `${lot.quantity_remaining} шт.`)}
+        <div class="ft-divider"></div>
+        <div class="ft-row ft-total"><span>В остатках (${lot.quantity_remaining}×${fmtCompactRub(lot.unit_cost)})</span><span class="ft-val">${fmtRub(lot.remaining_value)}</span></div>
+      </div>`;
+  }
+
+  if (scope === "sale") {
+    const sid = Number(rawId);
+    const s = data.sales_detail.find((item) => item.sale_id === sid);
+    if (!s) return "";
+    const isReturn = s.operation_type === "return";
+    const opLabel = isReturn ? "Возврат" : "Продажа";
+
+    if (metric === "revenue") {
+      return `
+        <div class="ft-title">${opLabel} #${s.sale_id} · Выручка</div>
+        <div class="ft-rows">
+          ${ftRow("Количество", `${isReturn ? `−${s.quantity}` : s.quantity} шт.`)}
+          ${ftRow("Цена за 1 шт.", fmtRub(s.unit_price))}
+          <div class="ft-divider"></div>
+          <div class="ft-row ft-total"><span>Итого сумма</span><span class="ft-val ${Number(s.revenue) < 0 ? "ft-neg" : ""}">${fmtRub(s.revenue)}</span></div>
+        </div>`;
+    }
+
+    if (metric === "fifo") {
+      const rows = s.fifo_slices.length
+        ? s.fifo_slices
+            .map((sl) => {
+              const prefix = sl.quantity < 0 ? `Возврат в #${sl.lot_id}` : `Партия #${sl.lot_id}`;
+              return ftRow(`${prefix} (${fmtDate(sl.received_date).slice(0, 5)}): ${Math.abs(sl.quantity)}×${fmtCompactRub(sl.unit_cost)}`, fmtRub(sl.total_cost), sl.quantity < 0 ? "ft-pos" : "");
+            })
+            .join("")
+        : `<div class="ft-muted">Списание в брак — партия не восстанавливалась.</div>`;
+      return `
+        <div class="ft-title">${opLabel} #${s.sale_id} · Движение FIFO</div>
+        <div class="ft-rows">${rows}</div>
+        <div class="ft-divider"></div>
+        <div class="ft-row ft-total"><span>Итого FIFO</span><span class="ft-val">${fmtRub(s.fifo_cogs)}</span></div>`;
+    }
+
+    if (metric === "expenses") {
+      const e = s.expenses;
+      const rows = [];
+      if (Number(e.commission) > 0) rows.push(ftRow("Комиссия МП", fmtRub(e.commission)));
+      if (Number(e.logistics) > 0) rows.push(ftRow("Логистика", fmtRub(e.logistics)));
+      if (Number(e.return_logistics) > 0) rows.push(ftRow("Обратная логистика", fmtRub(e.return_logistics)));
+      if (Number(e.ads) > 0) rows.push(ftRow("Реклама", fmtRub(e.ads)));
+      if (Number(e.other) > 0) rows.push(ftRow("Прочие расходы", fmtRub(e.other)));
+      return `
+        <div class="ft-title">${opLabel} #${s.sale_id} · Расходы</div>
+        <div class="ft-rows">${rows.join("") || `<div class="ft-muted">Расходов нет.</div>`}</div>
+        <div class="ft-divider"></div>
+        <div class="ft-row ft-total"><span>Итого расходы</span><span class="ft-val">${fmtRub(e.total)}</span></div>`;
+    }
+
+    if (metric === "profit") {
+      const e = s.expenses;
+      return `
+        <div class="ft-title">${opLabel} #${s.sale_id} · Расчёт прибыли</div>
+        <div class="ft-rows">
+          ${ftProfitLines(s.revenue, s.fifo_cogs, e.commission, e.logistics, e.return_logistics, e.ads, e.other, s.net_profit, s.margin_pct)}
+        </div>
+        <div class="ft-foot">Кликните по строке операции для раскрытия деталей</div>`;
+    }
+
+    if (metric === "margin") {
+      return ftMarginBody(`${opLabel} #${s.sale_id} · Маржа`, s.net_profit, s.revenue, s.fifo_cogs, s.expenses.total, s.margin_pct);
+    }
+  }
+
+  return "";
+}
+
+function positionFormulaTooltip(target) {
+  const tipEl = document.getElementById("formula-tooltip");
+  if (!tipEl || tipEl.classList.contains("hidden")) return;
+  const rect = target.getBoundingClientRect();
+  const tipRect = tipEl.getBoundingClientRect();
+  const margin = 12;
+
+  let top = rect.bottom + 8;
+  if (top + tipRect.height > window.innerHeight - margin) {
+    top = rect.top - tipRect.height - 8;
+  }
+  top = Math.max(margin, Math.min(top, window.innerHeight - tipRect.height - margin));
+
+  let left = rect.left;
+  if (left + tipRect.width > window.innerWidth - margin) {
+    left = window.innerWidth - tipRect.width - margin;
+  }
+  left = Math.max(margin, left);
+
+  tipEl.style.top = `${Math.round(top)}px`;
+  tipEl.style.left = `${Math.round(left)}px`;
+}
+
+function showFormulaTooltip(target) {
+  const tipEl = document.getElementById("formula-tooltip");
+  if (!tipEl || !target || !state.lastDashboard) return;
+  const html = buildFormulaTooltipHtml(target.dataset.tip, state.lastDashboard);
+  if (!html) return;
+  tipEl.innerHTML = html;
+  tipEl.classList.remove("hidden");
+  tipEl.setAttribute("aria-hidden", "false");
+  positionFormulaTooltip(target);
+}
+
+function hideFormulaTooltip() {
+  window.clearTimeout(tooltipState.timer);
+  tooltipState.timer = null;
+  tooltipState.activeTarget = null;
+  const tipEl = document.getElementById("formula-tooltip");
+  if (!tipEl) return;
+  tipEl.classList.add("hidden");
+  tipEl.setAttribute("aria-hidden", "true");
+}
+
+function initFormulaTooltips() {
+  const scheduleShow = (target) => {
+    if (!target || tooltipState.activeTarget === target) return;
+    window.clearTimeout(tooltipState.timer);
+    tooltipState.activeTarget = target;
+    tooltipState.timer = window.setTimeout(() => {
+      if (tooltipState.activeTarget === target) {
+        showFormulaTooltip(target);
+      }
+    }, 180);
+  };
+
+  document.addEventListener("mouseover", (evt) => {
+    const target = evt.target.closest ? evt.target.closest("[data-tip]") : null;
+    if (!target) {
+      if (tooltipState.activeTarget) hideFormulaTooltip();
+      return;
+    }
+    scheduleShow(target);
+  });
+
+  document.addEventListener("mouseout", (evt) => {
+    if (!tooltipState.activeTarget) return;
+    const related = evt.relatedTarget;
+    if (related && tooltipState.activeTarget.contains(related)) return;
+    hideFormulaTooltip();
+  });
+
+  document.addEventListener("focusin", (evt) => {
+    const target = evt.target.closest ? evt.target.closest("[data-tip]") : null;
+    if (target) scheduleShow(target);
+  });
+
+  document.addEventListener("focusout", (evt) => {
+    if (tooltipState.activeTarget && evt.target === tooltipState.activeTarget) {
+      hideFormulaTooltip();
+    }
+  });
+
+  document.addEventListener("mousedown", hideFormulaTooltip);
+  window.addEventListener("scroll", hideFormulaTooltip, true);
+}
+
 function openModal(id) {
+  hideFormulaTooltip();
   document.getElementById(id).classList.remove("hidden");
 }
 
@@ -1006,8 +1585,12 @@ function closeTopModal() {
 }
 
 function initEvents() {
+  initFormulaTooltips();
   document.addEventListener("keydown", (evt) => {
-    if (evt.key === "Escape") closeTopModal();
+    if (evt.key === "Escape") {
+      hideFormulaTooltip();
+      closeTopModal();
+    }
   });
 
   document.getElementById("btn-apply-filter").addEventListener("click", async () => {
@@ -1189,7 +1772,7 @@ function initEvents() {
       state.dateFrom = "";
       state.dateTo = "";
       await reloadAll();
-      showToast(res.message, res.status === "inserted" ? "ok" : "warn");
+      showToast(res.message, res.status === "skipped_duplicate" ? "warn" : "ok");
     } catch (err) {
       showToast(err.message, "err");
     }
