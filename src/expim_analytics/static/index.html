@@ -101,7 +101,7 @@
       <article class="card chart-card">
         <div class="card-header">
           <h2>Прибыль и расходы</h2>
-          <span class="muted">От выручки к чистой прибыли</span>
+          <span class="muted">Каскад: от выручки к чистой прибыли</span>
         </div>
         <div class="chart-box">
           <canvas id="chart-pnl"></canvas>
@@ -127,6 +127,16 @@
           <canvas id="chart-expenses"></canvas>
         </div>
       </article>
+    </section>
+
+    <section class="card chart-card" aria-label="Динамика по дням">
+      <div class="card-header">
+        <h2>Динамика выручки и прибыли по дням</h2>
+        <span class="muted">Тренд по датам операций и маркеры возвратов</span>
+      </div>
+      <div class="chart-box chart-box-daily">
+        <canvas id="chart-daily"></canvas>
+      </div>
     </section>
 
     <section class="two-col">

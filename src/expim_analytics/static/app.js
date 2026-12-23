@@ -16,6 +16,7 @@ const state = {
     pnl: null,
     products: null,
     expenses: null,
+    daily: null,
   },
 };
 
@@ -283,26 +284,57 @@ function renderCharts(data) {
 
   const pnlCtx = document.getElementById("chart-pnl");
   if (state.charts.pnl) state.charts.pnl.destroy();
+
+  // Настоящий каскадный Waterfall: Выручка -> −FIFO -> −расходы -> Чистая прибыль
+  const revVal = Number(kpi.revenue);
+  const cogsVal = Number(kpi.fifo_cogs);
+  const profitVal = Number(kpi.net_profit);
+
+  const wfLabels = ["Выручка", "− FIFO"];
+  const wfRanges = [[0, revVal]];
+  const wfDeltas = [revVal];
+  const wfColors = ["#2563eb"];
+
+  let running = revVal;
+  const afterFifo = running - cogsVal;
+  wfRanges.push([Math.min(running, afterFifo), Math.max(running, afterFifo)]);
+  wfDeltas.push(-cogsVal);
+  wfColors.push("#64748b");
+  running = afterFifo;
+
+  const wfExpLabels = {
+    commission: "− Комиссия",
+    ads: "− Реклама",
+    logistics: "− Логистика",
+    return_logistics: "− Обр. лог.",
+  };
+  for (const item of data.expense_breakdown) {
+    const val = Number(item.amount);
+    if (val <= 0) continue;
+    const nextVal = running - val;
+    wfLabels.push(wfExpLabels[item.category] || `− ${item.label}`);
+    wfRanges.push([Math.min(running, nextVal), Math.max(running, nextVal)]);
+    wfDeltas.push(-val);
+    wfColors.push(CAT_COLORS[item.category] || "#d97706");
+    running = nextVal;
+  }
+
+  wfLabels.push("Прибыль");
+  wfRanges.push([Math.min(0, profitVal), Math.max(0, profitVal)]);
+  wfDeltas.push(profitVal);
+  wfColors.push(profitVal >= 0 ? "#059669" : "#dc2626");
+
   state.charts.pnl = new Chart(pnlCtx, {
     type: "bar",
     data: {
-      labels: ["Выручка", "FIFO", "Расходы МП", "Прибыль"],
+      labels: wfLabels,
       datasets: [
         {
-          label: "Сумма, ₽",
-          data: [
-            Number(kpi.revenue),
-            Number(kpi.fifo_cogs),
-            Number(kpi.expenses_total),
-            Number(kpi.net_profit),
-          ],
-          backgroundColor: [
-            "#2563eb",
-            "#64748b",
-            "#d97706",
-            Number(kpi.net_profit) >= 0 ? "#059669" : "#dc2626",
-          ],
-          borderRadius: 6,
+          label: "Шаг, ₽",
+          data: wfRanges,
+          backgroundColor: wfColors,
+          borderRadius: 5,
+          borderSkipped: false,
         },
       ],
     },
@@ -312,7 +344,17 @@ function renderCharts(data) {
       maintainAspectRatio: false,
       plugins: {
         legend: { display: false },
-        tooltip: { callbacks: { label: (ctx) => fmtRub(ctx.parsed.y) } },
+        tooltip: {
+          callbacks: {
+            label: (ctx) => {
+              const delta = wfDeltas[ctx.dataIndex];
+              if (ctx.dataIndex === 0 || ctx.dataIndex === wfDeltas.length - 1) {
+                return fmtRub(delta);
+              }
+              return delta >= 0 ? `+${fmtRub(delta)}` : `−${fmtRub(Math.abs(delta))}`;
+            },
+          },
+        },
       },
       scales: {
         y: {
@@ -386,6 +428,77 @@ function renderCharts(data) {
               return `${item.label}: ${fmtRub(item.amount)} (${fmtPct(item.share_pct)})`;
             },
           },
+        },
+      },
+    },
+  });
+
+  // 4. Динамика выручки и прибыли по дням (с маркерами возвратов)
+  const dailyCtx = document.getElementById("chart-daily");
+  if (state.charts.daily) state.charts.daily.destroy();
+  const byDay = new Map();
+  for (const s of data.sales_detail) {
+    const entry = byDay.get(s.sale_date) || { rev: 0, profit: 0, hasReturn: false };
+    entry.rev += Number(s.revenue);
+    entry.profit += Number(s.net_profit);
+    if (s.operation_type === "return") entry.hasReturn = true;
+    byDay.set(s.sale_date, entry);
+  }
+  const dayKeys = Array.from(byDay.keys()).sort();
+  const dayLabels = dayKeys.map((d) => fmtDate(d).slice(0, 5));
+  const dayRev = dayKeys.map((d) => byDay.get(d).rev);
+  const dayProfit = dayKeys.map((d) => byDay.get(d).profit);
+  const dayHasReturn = dayKeys.map((d) => byDay.get(d).hasReturn);
+
+  state.charts.daily = new Chart(dailyCtx, {
+    type: "line",
+    data: {
+      labels: dayLabels.length ? dayLabels : ["Нет операций"],
+      datasets: [
+        {
+          label: "Выручка",
+          data: dayRev.length ? dayRev : [0],
+          borderColor: "#2563eb",
+          backgroundColor: "rgba(37, 99, 235, 0.08)",
+          fill: true,
+          tension: 0.25,
+          pointRadius: 4,
+          pointBackgroundColor: "#2563eb",
+        },
+        {
+          label: "Чистая прибыль",
+          data: dayProfit.length ? dayProfit : [0],
+          borderColor: "#059669",
+          backgroundColor: "transparent",
+          tension: 0.25,
+          pointRadius: dayHasReturn.map((ret) => (ret ? 7 : 4)),
+          pointBackgroundColor: dayHasReturn.map((ret) => (ret ? "#dc2626" : "#059669")),
+          pointBorderColor: "#ffffff",
+          pointBorderWidth: 1.5,
+        },
+      ],
+    },
+    options: {
+      animation: { duration: 150 },
+      responsive: true,
+      maintainAspectRatio: false,
+      plugins: {
+        legend: { position: "bottom", labels: { boxWidth: 12, font: { size: 11 } } },
+        tooltip: {
+          callbacks: {
+            label: (ctx) => {
+              const suffix =
+                ctx.datasetIndex === 1 && dayHasReturn[ctx.dataIndex]
+                  ? " (в этот день были возвраты)"
+                  : "";
+              return `${ctx.dataset.label}: ${fmtRub(ctx.parsed.y)}${suffix}`;
+            },
+          },
+        },
+      },
+      scales: {
+        y: {
+          ticks: { callback: (val) => `${Number(val).toLocaleString("ru-RU")} ₽` },
         },
       },
     },
@@ -533,6 +646,9 @@ function renderDashboard(data) {
   tbodyProducts.innerHTML = data.by_product
     .map((p) => {
       const selectedCls = state.selectedProduct === p.product_name ? "selected" : "";
+      const marginNum = Number(p.margin_pct);
+      const bulletWidthPct = Math.max(0, Math.min(100, (marginNum / 40) * 100));
+      const bulletColorCls = marginNum >= 20 ? "good" : marginNum >= 10 ? "mid" : "low";
       return `
       <tr class="product-row ${selectedCls}" data-product-name="${esc(p.product_name)}" title="Нажмите, чтобы отфильтровать операции по «${esc(p.product_name)}»">
         <td><strong>${esc(p.product_name)}</strong></td>
@@ -541,7 +657,18 @@ function renderDashboard(data) {
         <td class="num">${fmtRub(p.fifo_cogs)}</td>
         <td class="num">${fmtRub(p.expenses_total)}</td>
         <td class="num ${moneyClass(p.net_profit)}"><strong>${fmtRub(p.net_profit)}</strong></td>
-        <td class="num"><span class="badge ${marginBadgeClass(p.margin_pct)}">${fmtPct(p.margin_pct)}</span></td>
+        <td class="num">
+          <div class="bullet-cell" title="Маржа ${fmtPct(p.margin_pct)} · целевой ориентир 20%">
+            <span class="bullet-track">
+              <span class="bullet-zone-red"></span>
+              <span class="bullet-zone-amber"></span>
+              <span class="bullet-zone-green"></span>
+              <span class="bullet-bar ${bulletColorCls}" style="width:${bulletWidthPct.toFixed(1)}%"></span>
+              <span class="bullet-target"></span>
+            </span>
+            <span class="badge ${marginBadgeClass(p.margin_pct)}">${fmtPct(p.margin_pct)}</span>
+          </div>
+        </td>
         <td class="num">${p.stock_units} шт. (${fmtRub(p.stock_value)})</td>
       </tr>`;
     })

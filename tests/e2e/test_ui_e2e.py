@@ -89,12 +89,13 @@ def test_full_ui_workflow_playwright(live_server_url: str) -> None:
         page.goto(live_server_url, wait_until="networkidle")
         page.wait_for_selector("#kpi-revenue:has-text('6 900 ₽')")
 
-        # 1. Проверяем графики Chart.js
-        for canvas_id in ("#chart-pnl", "#chart-products", "#chart-expenses"):
+        # 1. Проверяем графики Chart.js и bullet-шкалы маржинальности
+        for canvas_id in ("#chart-pnl", "#chart-products", "#chart-expenses", "#chart-daily"):
             box: dict[str, float] | None = page.locator(canvas_id).bounding_box()
             assert box is not None
             assert box["width"] > 100
             assert box["height"] > 100
+        assert page.locator(".bullet-track").count() >= 2
 
         # 2. Отсутствие внутреннего программистского жаргона на видимом экране
         visible_text: str = page.locator("body").inner_text()

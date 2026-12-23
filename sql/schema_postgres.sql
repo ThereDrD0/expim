@@ -59,6 +59,7 @@ CREATE TABLE stock_lots (
     extra_costs_rub       NUMERIC(14, 2) NOT NULL DEFAULT 0 CHECK (extra_costs_rub >= 0),
     unit_cost_rub         NUMERIC(14, 4) NOT NULL CHECK (unit_cost_rub >= 0),
     cost_status           TEXT NOT NULL DEFAULT 'final' CHECK (cost_status IN ('estimated', 'final')),
+    warehouse_cluster     TEXT,                      -- опционально: склад/кластер (Москва, Казань, Юг, Урал, Сибирь)
     supplier_ref          TEXT,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -77,6 +78,7 @@ CREATE TABLE sales (
     quantity            INTEGER NOT NULL CHECK (quantity > 0),
     unit_price_rub      NUMERIC(14, 2) NOT NULL CHECK (unit_price_rub >= 0),
     revenue_rub         NUMERIC(14, 2) NOT NULL CHECK (revenue_rub >= 0),
+    warehouse_cluster   TEXT,                        -- склад/кластер отгрузки для расчёта индекса локализации
     updated_from_mp_at  TIMESTAMPTZ,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (marketplace_id, operation_type, external_order_id)
@@ -110,6 +112,7 @@ CREATE TABLE financial_transactions (
     product_id          BIGINT REFERENCES products (id),
     sale_id             BIGINT REFERENCES sales (id) ON DELETE SET NULL,
     category            TEXT NOT NULL,               -- commission, logistics, ads, storage, penalty, adjustment
+    warehouse_cluster   TEXT,                        -- опционально: склад/кластер (разные тарифы хранения и приёмки)
     amount_rub          NUMERIC(14, 2) NOT NULL,     -- расход > 0, компенсация/корректировка < 0
     is_period_locked    BOOLEAN NOT NULL DEFAULT FALSE,
     raw_payload         JSONB,
