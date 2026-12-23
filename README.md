@@ -11,7 +11,7 @@
 
 | Пункт ТЗ | Файл / ссылка |
 | :--- | :--- |
-| **1. Работающий прототип + инструкция запуска** | Веб-интерфейс на `http://127.0.0.1:8000` · [`docs/LAUNCH.md`](docs/LAUNCH.md) · [`start.bat`](start.bat) · [`start.sh`](start.sh) · [`Dockerfile`](Dockerfile) · [`docker-compose.yml`](docker-compose.yml) |
+| **1. Работающий прототип + инструкция запуска** | **Live-демо:** https://analytics.31-76-226-31.sslip.io · Веб-интерфейс на `http://127.0.0.1:8000` · [`docs/LAUNCH.md`](docs/LAUNCH.md) · [`start.bat`](start.bat) · [`start.sh`](start.sh) · [`Dockerfile`](Dockerfile) · [`docker-compose.yml`](docker-compose.yml) |
 | **2. Исходный код и автотесты** | [`src/expim_analytics/`](src/expim_analytics/) · [`tests/`](tests/) (53 теста: FIFO, возвраты и кросс-площадочные проверки, параметризованные краевые случаи, SQL-отчёт, CRUD API, идемпотентность, корректировка задним числом, локальный запуск/конфиг и **Playwright E2E**) |
 | **3. Архитектурная схема, структура БД и SQL-отчёт** | [`docs/01_architecture.md`](docs/01_architecture.md) · [`sql/schema_postgres.sql`](sql/schema_postgres.sql) · [`sql/report.sql`](sql/report.sql) |
 | **4. Ответы на Задание №3 (интеграции, производительность, стабильность, ИИ, улучшения)** | [`docs/03_operations_and_scaling.md`](docs/03_operations_and_scaling.md) · прямые разделы: [Работа с ИИ](docs/03_operations_and_scaling.md#4-работа-с-ии-при-выполнении-этого-задания), [Самостоятельные решения](docs/03_operations_and_scaling.md#решения-принятые-самостоятельно), [Ошибки ИИ](docs/03_operations_and_scaling.md#какие-ошибки-и-недочёты-были-обнаружены-и-исправлены), [Что не предусмотрено в ТЗ](docs/03_operations_and_scaling.md#5-что-не-предусмотрено-в-тз) |
@@ -20,6 +20,8 @@
 ---
 
 ## Быстрый старт
+
+**Открыть сразу без установки (Live-демо):** https://analytics.31-76-226-31.sslip.io
 
 Создавать `.env` вручную **не обязательно** — рабочие значения по умолчанию уже встроены.
 
